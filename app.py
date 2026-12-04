@@ -184,27 +184,23 @@ def get_live_price(asset_name: str, df: pd.DataFrame) -> float:
 # -------------------- PARIDTC5.0 INDICATORS, LIQUIDITY & PATTERNS --------------------
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     d = df.copy()
-    # PariDTC5.0 EMA ribbon (base 20, step 5)
     d["ema20"] = d["close"].ewm(span=20, adjust=False).mean()
     d["ema25"] = d["close"].ewm(span=25, adjust=False).mean()
     d["ema30"] = d["close"].ewm(span=30, adjust=False).mean()
     d["ema45"] = d["close"].ewm(span=45, adjust=False).mean()
 
-    # RSI (14)
     delta = d["close"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean().replace(0, np.nan)
     rs = gain / loss
     d["rsi"] = (100 - (100 / (1 + rs))).fillna(50)
 
-    # MACD (12, 26, 9)
     ema12 = d["close"].ewm(span=12, adjust=False).mean()
     ema26 = d["close"].ewm(span=26, adjust=False).mean()
     d["macd"] = ema12 - ema26
     d["macd_signal"] = d["macd"].ewm(span=9, adjust=False).mean()
     d["macd_hist"] = d["macd"] - d["macd_signal"]
 
-    # ATR (14) & ADX proxy
     tr = pd.concat(
         [
             d["high"] - d["low"],
@@ -225,11 +221,9 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(0)
     d["adx"] = dx.rolling(14).mean().fillna(20)
 
-    # Liquidity / Volume spike ratio
     vol_avg = d["volume"].rolling(20, min_periods=1).mean().replace(0, 1)
     d["vol_ratio"] = d["volume"] / vol_avg
 
-    # Candlestick Patterns
     o, h, l, c = d["open"], d["high"], d["low"], d["close"]
     po, pc = o.shift(1), c.shift(1)
     body = (c - o).abs()
@@ -289,10 +283,6 @@ def oi_support_resistance(df: pd.DataFrame, spot: float) -> tuple[float, float]:
 def evaluate_high_accuracy_signal(
     asset_name: str, tf: str, df: pd.DataFrame, spot: float, sup: float, res: float
 ) -> dict | None:
-    """
-    Returns a signal dict ONLY when market is NOT sideways and accuracy is between 70% and 100%.
-    Otherwise returns None (Active Trade displays 'NO').
-    """
     last = df.iloc[-1]
     cfg = ASSETS[asset_name]
 
@@ -429,39 +419,45 @@ def update_trades_status(trades: list[dict], asset_name: str, current_spot: floa
     for tr in trades:
         item = dict(tr)
         if item.get("asset") == asset_name and item.get("status") == "ACTIVE":
-            is_opt = item["contract"].endswith(("CE", "PE")) or "Delta" in item["contract"]
+            contract_str = str(item.get("contract", ""))
+            direction_str = str(item.get("direction", "BULLISH"))
+            entry_val = float(item.get("entry", current_spot))
+            sl_val = float(item.get("sl", entry_val))
+            t1_val = float(item.get("t1", item.get("target", entry_val)))
+
+            is_opt = contract_str.endswith(("CE", "PE")) or "Delta" in contract_str
             if is_opt:
                 ref_spot = float(item.get("ref_spot", current_spot))
                 delta_move = (
                     (current_spot - ref_spot) * 0.75
-                    if item["direction"] == "BULLISH"
+                    if direction_str == "BULLISH"
                     else (ref_spot - current_spot) * 0.75
                 )
-                mark_price = max(1.0, float(item["entry"]) + delta_move)
-                if mark_price >= float(item["t1"]):
+                mark_price = max(1.0, entry_val + delta_move)
+                if mark_price >= t1_val:
                     item["status"] = "EXPIRED"
                     item["outcome"] = "TARGET HIT"
                     item["closed_at"] = now_ist.strftime("%d %b %Y, %I:%M:%S %p IST")
-                elif mark_price <= float(item["sl"]):
+                elif mark_price <= sl_val:
                     item["status"] = "EXPIRED"
                     item["outcome"] = "SL HIT"
                     item["closed_at"] = now_ist.strftime("%d %b %Y, %I:%M:%S %p IST")
             else:
-                if item["direction"] == "BULLISH":
-                    if current_spot >= float(item["t1"]):
+                if direction_str == "BULLISH":
+                    if current_spot >= t1_val:
                         item["status"] = "EXPIRED"
                         item["outcome"] = "TARGET HIT"
                         item["closed_at"] = now_ist.strftime("%d %b %Y, %I:%M:%S %p IST")
-                    elif current_spot <= float(item["sl"]):
+                    elif current_spot <= sl_val:
                         item["status"] = "EXPIRED"
                         item["outcome"] = "SL HIT"
                         item["closed_at"] = now_ist.strftime("%d %b %Y, %I:%M:%S %p IST")
                 else:
-                    if current_spot <= float(item["t1"]):
+                    if current_spot <= t1_val:
                         item["status"] = "EXPIRED"
                         item["outcome"] = "TARGET HIT"
                         item["closed_at"] = now_ist.strftime("%d %b %Y, %I:%M:%S %p IST")
-                    elif current_spot >= float(item["sl"]):
+                    elif current_spot >= sl_val:
                         item["status"] = "EXPIRED"
                         item["outcome"] = "SL HIT"
                         item["closed_at"] = now_ist.strftime("%d %b %Y, %I:%M:%S %p IST")
@@ -552,14 +548,22 @@ active_for_asset = [
 
 if active_for_asset:
     cur_tr = active_for_asset[0]
+    t1_val = cur_tr.get("t1", cur_tr.get("target", "-"))
+    t2_val = cur_tr.get("t2", "-")
+    t3_val = cur_tr.get("t3", cur_tr.get("target", "-"))
+    rr_val = cur_tr.get("rr", "1:3")
+    acc_val = cur_tr.get("accuracy", "-")
+    sig_time = cur_tr.get("signal_time", cur_tr.get("generated_at", "-"))
+    reasons_txt = cur_tr.get("reasons", "-")
+
     a1, a2, a3, a4, a5, a6 = st.columns(6)
-    a1.metric("Trade", cur_tr["contract"])
-    a2.metric("Entry", f"{cur_tr['entry']}")
-    a3.metric("SL", f"{cur_tr['sl']}")
-    a4.metric("T1 / T2 / T3", f"{cur_tr['t1']} / {cur_tr['t2']} / {cur_tr['t3']}")
-    a5.metric("R:R & Accuracy", f"{cur_tr['rr']} ({cur_tr['accuracy']}%)")
-    a6.metric("Status", cur_tr["status"])
-    st.caption(f"Signal Time: {cur_tr['signal_time']}  |  Logic: {cur_tr['reasons']}")
+    a1.metric("Trade", cur_tr.get("contract", "-"))
+    a2.metric("Entry", f"{cur_tr.get('entry', '-')}")
+    a3.metric("SL", f"{cur_tr.get('sl', '-')}")
+    a4.metric("T1 / T2 / T3", f"{t1_val} / {t2_val} / {t3_val}")
+    a5.metric("R:R & Accuracy", f"{rr_val} ({acc_val}%)")
+    a6.metric("Status", cur_tr.get("status", "ACTIVE"))
+    st.caption(f"Signal Time: {sig_time}  |  Logic: {reasons_txt}")
 
     b1, b2, b3 = st.columns(3)
     with b1:
@@ -641,6 +645,10 @@ if asset_trades:
         "outcome",
         "closed_at",
     ]
-    st.dataframe(pd.DataFrame(asset_trades)[hist_cols], use_container_width=True, hide_index=True)
+    hist_df = pd.DataFrame(asset_trades)
+    for col in hist_cols:
+        if col not in hist_df.columns:
+            hist_df[col] = "-"
+    st.dataframe(hist_df[hist_cols], use_container_width=True, hide_index=True)
 else:
     st.caption(f"{selected_asset} ke liye pichle 7 din ka koi trade record nahi hai.")
