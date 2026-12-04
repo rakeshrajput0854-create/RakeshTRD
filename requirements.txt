@@ -1,0 +1,9 @@
+streamlit
+yfinance
+pandas
+numpy
+smartapi-python
+pyotp
+logzero
+websocket-client
+pycryptodome
