@@ -1,9 +1,7 @@
 streamlit
-yfinance
 pandas
 numpy
-smartapi-python
+plotly
+yfinance
 pyotp
-logzero
-websocket-client
-pycryptodome
+smartapi-python
