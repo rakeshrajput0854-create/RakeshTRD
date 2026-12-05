@@ -1,4 +1,4 @@
-streamlit>=1.37
+streamlit>=1.50
 pandas
 numpy
 plotly
@@ -6,3 +6,4 @@ yfinance
 scikit-learn
 # optional AI Analyst (Claude) ke liye neeche wali line se # hata do:
 anthropic
+requests
