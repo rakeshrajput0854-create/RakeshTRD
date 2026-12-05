@@ -3,5 +3,6 @@ pandas
 numpy
 plotly
 yfinance
-pyotp
+# Angel One live data chahiye to neeche ki 2 lines se # hata do
 smartapi-python
+pyotp
