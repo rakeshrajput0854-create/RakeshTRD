@@ -1,646 +1,382 @@
-import json
-import os
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
+import yfinance as yf
+from plotly.subplots import make_subplots
 
 try:
-    import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
-
-    HAS_PLOTLY = True
-except ImportError:
-    go = None
-    make_subplots = None
-    HAS_PLOTLY = False
-
-try:
-    import yfinance as yf
-except ImportError:
-    yf = None
-
-try:
-    from broker_feed import fetch_ltp
+    from broker_feed import fetch_ltp  # optional
 except ImportError:
     fetch_ltp = None
 
 IST = ZoneInfo("Asia/Kolkata")
-HISTORY_FILE = "trade_history.json"
-ALLOWED_TIMEFRAMES = ["5m", "10m", "15m", "30m", "45m"]
-MIN_AI_CONFIDENCE = 78
+TIMEFRAMES = ["5m", "10m", "15m", "30m", "45m"]
 
 ASSETS = {
-    "Nifty": {
-        "yf_symbol": "^NSEI",
-        "exchange": "NSE",
-        "tradingsymbol": "Nifty 50",
-        "token": "99926000",
-        "strike_step": 50,
-        "instrument_type": "OPTION",
-    },
-    "Sensex": {
-        "yf_symbol": "^BSESN",
-        "exchange": "BSE",
-        "tradingsymbol": "SENSEX",
-        "token": "99919000",
-        "strike_step": 100,
-        "instrument_type": "OPTION",
-    },
-    "Bitcoin": {
-        "yf_symbol": "BTC-USD",
-        "exchange": "CRYPTO_FUT",
-        "tradingsymbol": "BTC-FUT",
-        "token": None,
-        "strike_step": 100,
-        "instrument_type": "FUTURE",
-    },
-    "ETH": {
-        "yf_symbol": "ETH-USD",
-        "exchange": "CRYPTO_FUT",
-        "tradingsymbol": "ETH-FUT",
-        "token": None,
-        "strike_step": 10,
-        "instrument_type": "FUTURE",
-    },
+    "Nifty": {"yf": "^NSEI", "type": "OPTION", "step": 50, "nse": True,
+              "exchange": "NSE", "tsym": "Nifty 50", "token": "99926000"},
+    "Sensex": {"yf": "^BSESN", "type": "OPTION", "step": 100, "nse": True,
+               "exchange": "BSE", "tsym": "SENSEX", "token": "99919000"},
+    "Bitcoin": {"yf": "BTC-USD", "type": "FUTURE", "step": 100, "nse": False,
+                "exchange": "CRYPTO_FUT", "tsym": "BTC-FUT", "token": None},
+    "ETH": {"yf": "ETH-USD", "type": "FUTURE", "step": 10, "nse": False,
+            "exchange": "CRYPTO_FUT", "tsym": "ETH-FUT", "token": None},
 }
 
-st.set_page_config(page_title="RakeshTRD — AI 1:4–1:6 Terminal", layout="wide")
+st.set_page_config(page_title="RakeshTRD AI Terminal", page_icon="📈", layout="wide")
+
+# ------------------------------------------------------------------ STYLE
+st.markdown(
+    """
+<style>
+.stApp {background: radial-gradient(circle at top left,#0b1220 0%,#0a0f1c 45%,#05080f 100%); color:#e6edf7;}
+.block-container {padding-top:1.2rem; max-width:1300px;}
+h1,h2,h3 {letter-spacing:.3px;}
+.hero {padding:18px 24px; border-radius:18px; margin-bottom:14px;
+  background:linear-gradient(120deg,#0ea5e9 0%,#6366f1 55%,#a855f7 100%);
+  box-shadow:0 10px 30px rgba(99,102,241,.35);}
+.hero h1 {margin:0; color:#fff; font-size:1.7rem;}
+.hero p {margin:2px 0 0; color:#e0e7ff; font-size:.9rem;}
+div[data-testid="stMetric"] {background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.08);
+  padding:12px 14px; border-radius:14px;}
+div[data-testid="stMetricLabel"] {opacity:.7;}
+.sig {padding:20px 24px; border-radius:18px; margin:6px 0 14px; border:1px solid rgba(255,255,255,.12);}
+.sig.bull {background:linear-gradient(135deg,rgba(16,185,129,.28),rgba(5,46,35,.6)); box-shadow:0 0 30px rgba(16,185,129,.25);}
+.sig.bear {background:linear-gradient(135deg,rgba(239,68,68,.28),rgba(60,10,10,.6)); box-shadow:0 0 30px rgba(239,68,68,.25);}
+.sig.none {background:rgba(255,255,255,.04);}
+.sig .tag {font-size:.75rem; letter-spacing:2px; opacity:.8;}
+.sig .big {font-size:1.9rem; font-weight:800; margin:2px 0 10px;}
+.grid {display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:10px;}
+.cell {background:rgba(0,0,0,.28); border-radius:12px; padding:10px 12px;}
+.cell small {opacity:.65; display:block;}
+.cell b {font-size:1.15rem;}
+.note {font-size:.78rem; opacity:.65;}
+</style>
+""",
+    unsafe_allow_html=True,
+)
 
 
-def _parse_ist(dt_str: str) -> datetime:
-    dt = datetime.fromisoformat(dt_str)
-    return dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
+# ------------------------------------------------------------------ DATA
+def _prep(raw: pd.DataFrame) -> pd.DataFrame:
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    d = raw.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna().copy()
+    idx = pd.to_datetime(d.index)
+    d.index = idx.tz_localize("UTC").tz_convert(IST) if idx.tz is None else idx.tz_convert(IST)
+    return d.sort_index()
 
 
-def load_history() -> list[dict]:
-    cutoff = datetime.now(IST) - timedelta(days=7)
-    rows = []
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            for item in raw:
-                try:
-                    if _parse_ist(item["created_at"]) >= cutoff:
-                        rows.append(item)
-                except Exception:
-                    continue
-        except Exception:
-            rows = []
-    return rows
-
-
-def save_history(rows: list[dict]) -> None:
-    cutoff = datetime.now(IST) - timedelta(days=7)
-    kept = []
-    for item in rows:
-        try:
-            if _parse_ist(item["created_at"]) >= cutoff:
-                kept.append(item)
-        except Exception:
-            continue
+@st.cache_data(ttl=60, show_spinner=False)
+def load_ohlcv(symbol: str, tf: str, nse: bool) -> pd.DataFrame:
+    mins = int(tf[:-1])
+    base, period = ("5m", "10d") if mins in (5, 10) else ("15m", "30d")
     try:
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(kept, f, indent=2)
+        d = _prep(yf.download(symbol, period=period, interval=base, progress=False))
     except Exception:
-        pass
-
-
-@st.cache_data(ttl=25)
-def get_ohlcv_data(asset_name: str, tf: str) -> pd.DataFrame:
-    cfg = ASSETS[asset_name]
-    df = pd.DataFrame()
-
-    if yf is not None:
-        try:
-            if tf in ("5m", "10m"):
-                base_iv, period = "5m", "5d"
-            elif tf in ("15m", "30m"):
-                base_iv, period = "15m", "5d"
-            else:
-                base_iv, period = "1h", "10d"
-
-            raw = yf.download(cfg["yf_symbol"], period=period, interval=base_iv, progress=False)
-            if raw is not None and not raw.empty:
-                if isinstance(raw.columns, pd.MultiIndex):
-                    raw.columns = raw.columns.get_level_values(0)
-                clean = raw.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna().copy()
-                mins = int(tf.replace("m", ""))
-                if mins != int(base_iv.replace("m", "").replace("h", "60")):
-                    clean = (
-                        clean.resample(f"{mins}min")
-                        .agg(
-                            {
-                                "open": "first",
-                                "high": "max",
-                                "low": "min",
-                                "close": "last",
-                                "volume": "sum",
-                            }
-                        )
-                        .dropna()
-                    )
-                df = clean.tail(200).copy()
-        except Exception:
-            df = pd.DataFrame()
-
-    if df.empty:
-        base_map = {"Nifty": 24850.0, "Sensex": 81800.0, "Bitcoin": 96500.0, "ETH": 3450.0}
-        base = base_map[asset_name]
-        mins = int(tf.replace("m", ""))
-        idx = pd.date_range(end=datetime.now(IST), periods=180, freq=f"{mins}min")
-        rng = np.random.default_rng(abs(hash(f"{asset_name}_{tf}")) % 100000)
-        steps = rng.normal(0, base * 0.0015, size=len(idx))
-        close = base + np.cumsum(steps)
-        high = close + np.abs(rng.normal(0, base * 0.0012, size=len(idx)))
-        low = close - np.abs(rng.normal(0, base * 0.0012, size=len(idx)))
-        open_p = np.roll(close, 1)
-        open_p[0] = close[0]
-        vol = rng.integers(90000, 800000, size=len(idx))
-        df = pd.DataFrame({"open": open_p, "high": high, "low": low, "close": close, "volume": vol}, index=idx)
-
-    chg = df["close"].diff().fillna(0)
-    pe_oi = np.where(chg < 0, df["volume"] * 0.55, df["volume"] * 0.30).cumsum() + 250000
-    ce_oi = np.where(chg > 0, df["volume"] * 0.55, df["volume"] * 0.30).cumsum() + 250000
-    df["pe_oi"] = np.maximum(50000, pe_oi).astype(float)
-    df["ce_oi"] = np.maximum(50000, ce_oi).astype(float)
-    df["oi"] = df["pe_oi"] + df["ce_oi"]
-    df["pcr"] = (df["pe_oi"] / df["ce_oi"].replace(0, 1)).round(2)
-    return df
-
-
-def get_live_price(asset_name: str, df: pd.DataFrame) -> float:
-    cfg = ASSETS[asset_name]
-    if fetch_ltp is not None and cfg["token"]:
-        try:
-            ltp = fetch_ltp(cfg["exchange"], cfg["tradingsymbol"], cfg["token"])
-            if ltp and float(ltp) > 0:
-                return float(ltp)
-        except Exception:
-            pass
-    return float(df["close"].iloc[-1])
-
-
-def compute_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    d = df.copy()
-    for span in (9, 20, 25, 30, 45, 50):
-        d[f"ema{span}"] = d["close"].ewm(span=span, adjust=False).mean()
-
-    tp = (d["high"] + d["low"] + d["close"]) / 3.0
-    vol_sum = d["volume"].rolling(24, min_periods=1).sum().replace(0, 1)
-    d["vwap"] = (tp * d["volume"]).rolling(24, min_periods=1).sum() / vol_sum
-
-    delta = d["close"].diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean().replace(0, np.nan)
-    d["rsi"] = (100 - (100 / (1 + (gain / loss)))).fillna(50)
-
-    ema12 = d["close"].ewm(span=12, adjust=False).mean()
-    ema26 = d["close"].ewm(span=26, adjust=False).mean()
-    d["macd"] = ema12 - ema26
-    d["macd_sig"] = d["macd"].ewm(span=9, adjust=False).mean()
-    d["macd_hist"] = d["macd"] - d["macd_sig"]
-
-    tr = pd.concat(
-        [
-            d["high"] - d["low"],
-            (d["high"] - d["close"].shift(1)).abs(),
-            (d["low"] - d["close"].shift(1)).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    d["atr"] = tr.rolling(14).mean().bfill()
-
-    up_m = d["high"].diff().clip(lower=0)
-    dn_m = (-d["low"].diff()).clip(lower=0)
-    pdm = np.where(up_m > dn_m, up_m, 0.0)
-    mdm = np.where(dn_m > up_m, dn_m, 0.0)
-    atr_s = d["atr"].replace(0, np.nan)
-    pdi = 100 * pd.Series(pdm, index=d.index).rolling(14).mean() / atr_s
-    mdi = 100 * pd.Series(mdm, index=d.index).rolling(14).mean() / atr_s
-    dx = (100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)).fillna(0)
-    d["adx"] = dx.rolling(14).mean().fillna(20)
-
-    vol_avg = d["volume"].rolling(20, min_periods=1).mean().replace(0, 1)
-    d["vol_ratio"] = d["volume"] / vol_avg
-
-    o, h, l, c = d["open"], d["high"], d["low"], d["close"]
-    po, pc = o.shift(1), c.shift(1)
-    body = (c - o).abs()
-    rng_c = (h - l).replace(0, 1e-6)
-    u_wick = h - pd.concat([o, c], axis=1).max(axis=1)
-    l_wick = pd.concat([o, c], axis=1).min(axis=1) - l
-
-    pats = []
-    for i in range(len(d)):
-        p = []
-        if i > 0 and pc.iloc[i] < po.iloc[i] and c.iloc[i] > o.iloc[i] and c.iloc[i] >= po.iloc[i] and o.iloc[i] <= pc.iloc[i]:
-            p.append("Bullish Engulfing")
-        if i > 0 and pc.iloc[i] > po.iloc[i] and c.iloc[i] < o.iloc[i] and o.iloc[i] >= pc.iloc[i] and c.iloc[i] <= po.iloc[i]:
-            p.append("Bearish Engulfing")
-        if l_wick.iloc[i] >= 2 * body.iloc[i] and u_wick.iloc[i] <= body.iloc[i] and c.iloc[i] >= o.iloc[i]:
-            p.append("Hammer")
-        if u_wick.iloc[i] >= 2 * body.iloc[i] and l_wick.iloc[i] <= body.iloc[i] and o.iloc[i] >= c.iloc[i]:
-            p.append("Shooting Star")
-        if body.iloc[i] <= 0.12 * rng_c.iloc[i]:
-            p.append("Doji")
-        pats.append(", ".join(p) if p else "Neutral")
-    d["pattern"] = pats
+        return pd.DataFrame()
+    if d.empty:
+        return d
+    if mins not in (5, 15):
+        d = (
+            d.resample(f"{mins}min", offset="15min" if nse else "0min")
+            .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+            .dropna(subset=["close"])
+        )
+    # sirf closed candles (repaint nahi hoga)
+    if len(d) and d.index[-1] + timedelta(minutes=mins) > datetime.now(IST):
+        d = d.iloc[:-1]
     return d
 
 
-def oi_levels_and_greeks(df: pd.DataFrame, spot: float, direction: str) -> dict:
-    bins = np.linspace(df["low"].min(), df["high"].max(), 28)
-    weights = (df["oi"] * 0.7 + df["volume"] * 0.3).to_numpy()
-    hist, edges = np.histogram(df["close"].to_numpy(), bins=bins, weights=weights)
-    centers = 0.5 * (edges[:-1] + edges[1:])
+@st.cache_data(ttl=600, show_spinner=False)
+def load_htf(symbol: str) -> pd.Series:
+    try:
+        d = _prep(yf.download(symbol, period="60d", interval="1h", progress=False))
+    except Exception:
+        return pd.Series(dtype=float)
+    if d.empty:
+        return pd.Series(dtype=float)
+    e20 = d["close"].ewm(span=20, adjust=False).mean()
+    e50 = d["close"].ewm(span=50, adjust=False).mean()
+    return pd.Series(np.where(e20 > e50, 1, -1), index=d.index).shift(1)
 
-    sup = (
-        float(centers[centers < spot][np.argmax(hist[centers < spot])])
-        if np.any(centers < spot)
-        else float(df["low"].tail(20).min())
+
+# ------------------------------------------------------------------ INDICATORS
+def add_indicators(d: pd.DataFrame, htf: pd.Series) -> pd.DataFrame:
+    d = d.copy()
+    o, h, l, c = d["open"], d["high"], d["low"], d["close"]
+    has_vol = d["volume"].sum() > 0
+    d.attrs["has_vol"] = has_vol
+
+    for s in (9, 20, 25, 45):
+        d[f"ema{s}"] = c.ewm(span=s, adjust=False).mean()
+
+    tp = (h + l + c) / 3
+    w = d["volume"] if has_vol else pd.Series(1.0, index=d.index)
+    day = d.index.date
+    d["vwap"] = (tp * w).groupby(day).cumsum() / w.groupby(day).cumsum()
+
+    delta = c.diff()
+    ag = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    al = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean().replace(0, np.nan)
+    d["rsi"] = (100 - 100 / (1 + ag / al)).fillna(50)
+
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    d["macd_hist"] = macd - macd.ewm(span=9, adjust=False).mean()
+
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    d["atr"] = atr
+    up, dn = h.diff(), -l.diff()
+    pdm = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=d.index)
+    mdm = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=d.index)
+    pdi = 100 * pdm.ewm(alpha=1 / 14, adjust=False).mean() / atr
+    mdi = 100 * mdm.ewm(alpha=1 / 14, adjust=False).mean() / atr
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+    d["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0)
+
+    d["vol_ratio"] = d["volume"] / d["volume"].rolling(20, min_periods=1).mean().replace(0, np.nan)
+    d["range_x"] = (h - l) / atr.replace(0, np.nan)
+
+    body = (c - o).abs()
+    uw, lw = h - np.maximum(o, c), np.minimum(o, c) - l
+    po, pc = o.shift(), c.shift()
+    d["bull_pat"] = ((pc < po) & (c > o) & (c >= po) & (o <= pc)) | ((lw >= 2 * body) & (uw <= body) & (c >= o))
+    d["bear_pat"] = ((pc > po) & (c < o) & (o >= pc) & (c <= po)) | ((uw >= 2 * body) & (lw <= body) & (o >= c))
+
+    d["htf"] = htf.reindex(d.index, method="ffill").fillna(0) if len(htf) else 0
+    return d
+
+
+def add_signals(d: pd.DataFrame, min_score: int, nse: bool) -> pd.DataFrame:
+    d = d.copy()
+    trend_up = d["ema20"] > d["ema45"]
+    expansion = (d["vol_ratio"] >= 1.2) if d.attrs.get("has_vol") else (d["range_x"] >= 1.3)
+
+    bull = (
+        ((d["ema20"] > d["ema25"]) & (d["ema25"] > d["ema45"]) & (d["close"] > d["ema45"])) * 25
+        + ((d["close"] >= d["vwap"]) & (d["ema9"] >= d["vwap"])) * 15
+        + ((d["rsi"] >= 55) & (d["macd_hist"] > 0)) * 20
+        + ((d["adx"] >= 22) & trend_up) * 15
+        + (expansion & trend_up) * 10
+        + d["bull_pat"] * 10
+        + (d["htf"] == 1) * 15
     )
-    res = (
-        float(centers[centers > spot][np.argmax(hist[centers > spot])])
-        if np.any(centers > spot)
-        else float(df["high"].tail(20).max())
+    bear = (
+        ((d["ema20"] < d["ema25"]) & (d["ema25"] < d["ema45"]) & (d["close"] < d["ema45"])) * 25
+        + ((d["close"] <= d["vwap"]) & (d["ema9"] <= d["vwap"])) * 15
+        + ((d["rsi"] <= 45) & (d["macd_hist"] < 0)) * 20
+        + ((d["adx"] >= 22) & ~trend_up) * 15
+        + (expansion & ~trend_up) * 10
+        + d["bear_pat"] * 10
+        + (d["htf"] == -1) * 15
     )
-    pcr = float(df["pcr"].iloc[-1])
-    adx = float(df["adx"].iloc[-1])
-    delta_est = round(min(0.89, max(0.60, 0.68 + (adx - 20) * 0.007 + (0.04 if direction == "BULLISH" else 0.0))), 2)
-    gamma_est = round(max(0.01, min(0.08, 0.04 * (25 / max(adx, 10)))), 3)
-    theta_est = round(-abs(spot * 0.00035), 2)
-    vega_est = round(max(2.0, float(df["atr"].iloc[-1]) * 0.25), 2)
+    d["score"] = np.minimum(100, np.maximum(bull, bear))
+    d["dir"] = np.where(bull >= bear, 1, -1)
 
-    return {
-        "support": round(sup, 2),
-        "resistance": round(res, 2),
-        "pcr": pcr,
-        "delta": delta_est,
-        "gamma": gamma_est,
-        "theta": theta_est,
-        "vega": vega_est,
-    }
+    mod = d.index.hour * 60 + d.index.minute
+    session_ok = ((mod >= 570) & (mod <= 885)) if nse else True  # 9:30 - 14:45
+    htf_ok = (d["htf"] == 0) | (d["htf"] == d["dir"])
+    d["signal"] = np.where((d["score"] >= min_score) & (d["adx"] >= 19) & htf_ok & session_ok, d["dir"], 0)
+    return d
 
 
-def score_bar_for_signal(asset_name: str, tf: str, row: pd.Series, recent_df: pd.DataFrame, bar_time: datetime) -> dict | None:
-    """
-    AI signal generator targeting big moves with exact 1:4, 1:5, or 1:6 Risk-Reward.
-    SL and Target are dynamically calculated from volatility (ATR), candle structure, and OI levels.
-    """
-    spot = float(row["close"])
-    cfg = ASSETS[asset_name]
+# ------------------------------------------------------------------ SIMULATION (honest backtest)
+def simulate(d: pd.DataFrame, cfg: dict, max_hold: int = 48) -> pd.DataFrame:
+    o, h, l, c = (d[k].to_numpy() for k in ("open", "high", "low", "close"))
+    sig, atrs = d["signal"].to_numpy(), d["atr"].to_numpy()
+    n, i, rows = len(d), 50, []
 
-    rng_pct = ((recent_df["high"].max() - recent_df["low"].min()) / max(spot, 1.0)) * 100.0
-    ema_gap_pct = (abs(float(row["ema20"]) - float(row["ema45"])) / max(spot, 1.0)) * 100.0
-    if (rng_pct < 0.25 and ema_gap_pct < 0.08) or (float(row["adx"]) < 19.0 and float(row["vol_ratio"]) < 1.05):
-        return None
+    while i < n - 1:
+        if sig[i] == 0:
+            i += 1
+            continue
+        s = int(sig[i])
+        entry = o[i + 1]  # next candle open
+        risk = max(atrs[i] * 1.2, entry * 0.0015)
+        score, adx = d["score"].iloc[i], d["adx"].iloc[i]
+        vr = d["vol_ratio"].iloc[i] if d.attrs.get("has_vol") else d["range_x"].iloc[i]
+        rr = 6 if (score >= 90 and adx >= 28) else 5 if (score >= 84 or (vr == vr and vr >= 1.5)) else 4
+        sl, tgt = entry - s * risk, entry + s * risk * rr
 
-    bull = 0
-    bear = 0
-    notes = []
-
-    if spot > float(row["ema45"]) and float(row["ema20"]) > float(row["ema25"]) > float(row["ema45"]):
-        bull += 25
-        notes.append("Bull EMA Stack")
-    elif spot < float(row["ema45"]) and float(row["ema20"]) < float(row["ema25"]) < float(row["ema45"]):
-        bear += 25
-        notes.append("Bear EMA Stack")
-
-    if spot >= float(row["vwap"]) and float(row["ema9"]) >= float(row["vwap"]):
-        bull += 15
-        notes.append("Above VWAP+EMA9")
-    elif spot <= float(row["vwap"]) and float(row["ema9"]) <= float(row["vwap"]):
-        bear += 15
-        notes.append("Below VWAP+EMA9")
-
-    if float(row["adx"]) >= 22.0:
-        if bull >= bear:
-            bull += 15
+        outcome, R, exit_i = "OPEN", 0.0, None
+        end = min(n, i + 1 + max_hold)
+        for j in range(i + 1, end):
+            hit_sl = l[j] <= sl if s == 1 else h[j] >= sl
+            hit_tp = h[j] >= tgt if s == 1 else l[j] <= tgt
+            if hit_sl:  # same candle me dono -> SL pehle (conservative)
+                outcome, R, exit_i = "SL HIT", -1.0, j
+                break
+            if hit_tp:
+                outcome, R, exit_i = "TARGET HIT", float(rr), j
+                break
         else:
-            bear += 15
-        notes.append(f"Strong ADX {row['adx']:.1f}")
+            if end - (i + 1) == max_hold:
+                outcome, exit_i = "TIMEOUT", end - 1
+                R = round((c[exit_i] - entry) * s / risk, 2)
 
-    if float(row["rsi"]) >= 55.0 and float(row["macd_hist"]) > 0:
-        bull += 20
-        notes.append(f"RSI {row['rsi']:.1f} & MACD+")
-    elif float(row["rsi"]) <= 45.0 and float(row["macd_hist"]) < 0:
-        bear += 20
-        notes.append(f"RSI {row['rsi']:.1f} & MACD-")
-
-    if float(row["vol_ratio"]) >= 1.20:
-        if bull >= bear:
-            bull += 15
+        step = cfg["step"]
+        atm = int(round(entry / step) * step)
+        if cfg["type"] == "OPTION":
+            contract = f"{atm} {'CE' if s == 1 else 'PE'}"
         else:
-            bear += 15
-        notes.append(f"Volume Surge {row['vol_ratio']:.2f}x")
-
-    pat = str(row["pattern"])
-    if any(k in pat for k in ["Bullish Engulfing", "Hammer"]):
-        bull += 15
-        notes.append(pat)
-    elif any(k in pat for k in ["Bearish Engulfing", "Shooting Star"]):
-        bear += 15
-        notes.append(pat)
-
-    pcr_val = float(row["pcr"])
-    if pcr_val >= 1.05:
-        bull += 10
-        notes.append(f"PCR {pcr_val}")
-    elif pcr_val <= 0.90:
-        bear += 10
-        notes.append(f"PCR {pcr_val}")
-
-    direction = "BULLISH" if bull >= bear else "BEARISH"
-    confidence = min(100, int(max(bull, bear)))
-    if confidence < MIN_AI_CONFIDENCE:
-        return None
-
-    g = oi_levels_and_greeks(recent_df, spot, direction)
-
-    # Exact 1:4, 1:5, or 1:6 R:R based on momentum & confidence
-    if confidence >= 90 and float(row["adx"]) >= 28.0:
-        rr_mult = 6
-    elif confidence >= 84 or float(row["vol_ratio"]) >= 1.5:
-        rr_mult = 5
-    else:
-        rr_mult = 4
-
-    atr_val = max(float(row["atr"]), spot * 0.0018)
-    step = cfg["strike_step"]
-
-    if cfg["instrument_type"] == "OPTION":
-        # Option premium dynamic SL & target (1:4 / 1:5 / 1:6)
-        if direction == "BULLISH":
-            strike = int(round((spot - step) / step) * step)
-            contract = f"{asset_name} {strike}CE"
-            entry = round(max(85.0, atr_val * 1.5), 2)
-            sl_dist = round(max(15.0, entry * 0.16), 2)
-            sl = round(max(5.0, entry - sl_dist), 2)
-            target = round(entry + sl_dist * rr_mult, 2)
-            move_pts = round(target - entry, 1)
-        else:
-            strike = int(round((spot + step) / step) * step)
-            contract = f"{asset_name} {strike}PE"
-            entry = round(max(85.0, atr_val * 1.5), 2)
-            sl_dist = round(max(15.0, entry * 0.16), 2)
-            sl = round(max(5.0, entry - sl_dist), 2)
-            target = round(entry + sl_dist * rr_mult, 2)
-            move_pts = round(target - entry, 1)
-    else:
-        # Crypto Futures dynamic SL & target bounded by nearby OI resistance/support when sensible
-        sl_dist = round(max(atr_val * 1.1, spot * 0.0035), 2)
-        if direction == "BULLISH":
-            contract = f"{cfg['tradingsymbol']} LONG"
-            entry = round(spot, 2)
-            swing_low = float(recent_df["low"].tail(6).min())
-            sl = round(min(entry - sl_dist, swing_low - atr_val * 0.25), 2)
-            actual_risk = max(entry - sl, sl_dist)
-            oi_cap = g["resistance"] if g["resistance"] > entry + actual_risk * 4 else entry + actual_risk * rr_mult
-            target = round(max(entry + actual_risk * 4, min(entry + actual_risk * rr_mult, oi_cap)), 2)
-            move_pts = round(target - entry, 1)
-        else:
-            contract = f"{cfg['tradingsymbol']} SHORT"
-            entry = round(spot, 2)
-            swing_high = float(recent_df["high"].tail(6).max())
-            sl = round(max(entry + sl_dist, swing_high + atr_val * 0.25), 2)
-            actual_risk = max(sl - entry, sl_dist)
-            oi_floor = g["support"] if g["support"] < entry - actual_risk * 4 else entry - actual_risk * rr_mult
-            target = round(min(entry - actual_risk * 4, max(entry - actual_risk * rr_mult, oi_floor)), 2)
-            move_pts = round(entry - target, 1)
-
-    bar_ist = bar_time.replace(tzinfo=IST) if bar_time.tzinfo is None else bar_time.astimezone(IST)
-
-    return {
-        "id": f"{asset_name}_{tf}_{bar_ist.strftime('%Y%m%d%H%M%S')}",
-        "asset": asset_name,
-        "timeframe": tf,
-        "instrument_type": cfg["instrument_type"],
-        "direction": direction,
-        "contract": contract,
-        "entry": entry,
-        "sl": sl,
-        "target": target,
-        "target_pts": move_pts,
-        "rr": f"1:{rr_mult}",
-        "confidence": confidence,
-        "delta": g["delta"],
-        "pcr": g["pcr"],
-        "support": g["support"],
-        "resistance": g["resistance"],
-        "reasons": " | ".join(notes),
-        "signal_time": bar_ist.strftime("%d %b %Y, %I:%M:%S %p IST"),
-        "created_at": bar_ist.isoformat(),
-        "ref_spot": spot,
-        "status": "ACTIVE",
-        "outcome": "ACTIVE",
-        "closed_at": "-",
-    }
-
-
-def run_background_replay_and_eval(trades: list[dict], asset_name: str, tf: str, df: pd.DataFrame) -> list[dict]:
-    updated = [dict(t) for t in trades]
-    existing_ids = {t.get("id") for t in updated}
-
-    start_idx = max(35, len(df) - 35)
-    for idx in range(start_idx, len(df)):
-        row = df.iloc[idx]
-        win_df = df.iloc[max(0, idx - 30) : idx + 1]
-        bar_dt = df.index[idx].to_pydatetime() if hasattr(df.index[idx], "to_pydatetime") else datetime.now(IST)
-        bar_ist = bar_dt.replace(tzinfo=IST) if bar_dt.tzinfo is None else bar_dt.astimezone(IST)
-        bar_str = bar_ist.strftime("%d %b %Y, %I:%M:%S %p IST")
-
-        for tr in updated:
-            if tr.get("asset") == asset_name and tr.get("status") == "ACTIVE":
-                inst = tr.get("instrument_type", "OPTION")
-                d_dir = tr.get("direction", "BULLISH")
-                entry_v = float(tr.get("entry", row["close"]))
-                sl_v = float(tr.get("sl", entry_v))
-                tgt_v = float(tr.get("target", entry_v))
-                ref_s = float(tr.get("ref_spot", row["close"]))
-
-                if inst == "OPTION":
-                    delta_v = float(tr.get("delta", 0.72))
-                    move_h = (float(row["high"]) - ref_s) * delta_v if d_dir == "BULLISH" else (ref_s - float(row["low"])) * delta_v
-                    move_l = (float(row["low"]) - ref_s) * delta_v if d_dir == "BULLISH" else (ref_s - float(row["high"])) * delta_v
-                    hi_p = max(1.0, entry_v + move_h)
-                    lo_p = max(1.0, entry_v + move_l)
-                    if hi_p >= tgt_v:
-                        tr["status"] = "EXPIRED"
-                        tr["outcome"] = "TARGET HIT"
-                        tr["closed_at"] = bar_str
-                    elif lo_p <= sl_v:
-                        tr["status"] = "EXPIRED"
-                        tr["outcome"] = "SL HIT"
-                        tr["closed_at"] = bar_str
-                else:
-                    if d_dir == "BULLISH":
-                        if float(row["high"]) >= tgt_v:
-                            tr["status"] = "EXPIRED"
-                            tr["outcome"] = "TARGET HIT"
-                            tr["closed_at"] = bar_str
-                        elif float(row["low"]) <= sl_v:
-                            tr["status"] = "EXPIRED"
-                            tr["outcome"] = "SL HIT"
-                            tr["closed_at"] = bar_str
-                    else:
-                        if float(row["low"]) <= tgt_v:
-                            tr["status"] = "EXPIRED"
-                            tr["outcome"] = "TARGET HIT"
-                            tr["closed_at"] = bar_str
-                        elif float(row["high"]) >= sl_v:
-                            tr["status"] = "EXPIRED"
-                            tr["outcome"] = "SL HIT"
-                            tr["closed_at"] = bar_str
-
-        has_active = any(t.get("asset") == asset_name and t.get("status") == "ACTIVE" for t in updated)
-        if not has_active:
-            cand = score_bar_for_signal(asset_name, tf, row, win_df, bar_ist)
-            if cand and cand["id"] not in existing_ids:
-                updated.insert(0, cand)
-                existing_ids.add(cand["id"])
-
-    return updated
-
-
-# -------------------- UI --------------------
-st.title("RakeshTRD — AI Multi-Asset Terminal (1:4 / 1:5 / 1:6)")
-
-c1, c2, c3 = st.columns([2, 1.5, 1.5])
-with c1:
-    selected_asset = st.selectbox("Select Market", list(ASSETS.keys()), index=0)
-with c2:
-    selected_tf = st.selectbox("Timeframe", ALLOWED_TIMEFRAMES, index=0)
-with c3:
-    auto_sync = st.toggle("Background AI Auto-Track", value=True)
-
-raw_df = get_ohlcv_data(selected_asset, selected_tf)
-df = compute_all_indicators(raw_df)
-live_price = get_live_price(selected_asset, df)
-
-if "trades" not in st.session_state:
-    st.session_state.trades = load_history()
-
-if auto_sync:
-    st.session_state.trades = run_background_replay_and_eval(st.session_state.trades, selected_asset, selected_tf, df)
-    save_history(st.session_state.trades)
-
-cur_row = df.iloc[-1]
-greeks_oi = oi_levels_and_greeks(df, live_price, "BULLISH" if live_price >= float(cur_row["ema45"]) else "BEARISH")
-prev_c = float(df["close"].iloc[-2]) if len(df) > 1 else live_price
-chg = live_price - prev_c
-chg_pct = (chg / prev_c * 100) if prev_c else 0.0
-
-m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric(f"{selected_asset} Price", f"{live_price:,.2f}", f"{chg:+.2f} ({chg_pct:+.2f}%)")
-m2.metric("OI Support", f"{greeks_oi['support']:,.2f}")
-m3.metric("OI Resistance", f"{greeks_oi['resistance']:,.2f}")
-m4.metric("PCR", f"{greeks_oi['pcr']:.2f}")
-m5.metric("Delta (Est.)", f"{greeks_oi['delta']:.2f}")
-
-if HAS_PLOTLY:
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.74, 0.26], vertical_spacing=0.04)
-    fig.add_trace(
-        go.Candlestick(
-            x=df.index,
-            open=df["open"],
-            high=df["high"],
-            low=df["low"],
-            close=df["close"],
-            name=selected_asset,
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(go.Scatter(x=df.index, y=df["ema20"], name="EMA 20", line=dict(width=1.3)), row=1, col=1)
-    fig.add_trace(go.Scatter(x=df.index, y=df["ema45"], name="EMA 45", line=dict(width=1.5)), row=1, col=1)
-    fig.add_hline(y=greeks_oi["resistance"], line_dash="dash", line_color="red", annotation_text=f"Res {greeks_oi['resistance']}", row=1, col=1)
-    fig.add_hline(y=greeks_oi["support"], line_dash="dash", line_color="green", annotation_text=f"Sup {greeks_oi['support']}", row=1, col=1)
-    fig.add_trace(go.Bar(x=df.index, y=df["oi"], name="OI Liquidity", opacity=0.6), row=2, col=1)
-    fig.update_layout(height=470, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=25, b=10))
-    st.plotly_chart(fig, use_container_width=True)
-else:
-    st.line_chart(df[["close", "ema20", "ema45"]].tail(100))
-
-# -------------------- ACTIVE TRADE BLOCK --------------------
-st.subheader(f"Active Trade — {selected_asset} ({selected_tf})")
-active_list = [t for t in st.session_state.trades if t.get("asset") == selected_asset and t.get("status") == "ACTIVE"]
-
-if active_list:
-    act = active_list[0]
-    a1, a2, a3, a4, a5, a6 = st.columns(6)
-    a1.metric("Trade", act.get("contract", "-"))
-    a2.metric("Entry", f"{act.get('entry', '-')}")
-    a3.metric("AI SL", f"{act.get('sl', '-')}")
-    a4.metric("AI Target", f"{act.get('target', '-')} ({act.get('rr', '-')})")
-    a5.metric("Accuracy", f"{act.get('confidence', '-')}%")
-    a6.metric("Status", act.get("status", "ACTIVE"))
-    st.caption(
-        f"Time: {act.get('signal_time', '-')}  |  Est Move: {act.get('target_pts', '-')} pts  |  Delta: {act.get('delta', '-')}  |  PCR: {act.get('pcr', '-')}  |  {act.get('reasons', '-')}"
-    )
-
-    b1, b2 = st.columns(2)
-    with b1:
-        if st.button("Target Hit → Move to History"):
-            act["status"] = "EXPIRED"
-            act["outcome"] = "TARGET HIT"
-            act["closed_at"] = datetime.now(IST).strftime("%d %b %Y, %I:%M:%S %p IST")
-            save_history(st.session_state.trades)
-            st.rerun()
-    with b2:
-        if st.button("SL Hit → Move to History"):
-            act["status"] = "EXPIRED"
-            act["outcome"] = "SL HIT"
-            act["closed_at"] = datetime.now(IST).strftime("%d %b %Y, %I:%M:%S %p IST")
-            save_history(st.session_state.trades)
-            st.rerun()
-else:
-    st.warning("NO — Sideways market ya AI confidence 78% se kam hai. High-accuracy 1:4–1:6 setup banne par trade active hoga.")
-
-# -------------------- ASSET-SPECIFIC 7-DAY HISTORY --------------------
-st.subheader(f"{selected_asset} — 7-Day Trade History")
-asset_hist = [t for t in st.session_state.trades if t.get("asset") == selected_asset]
-closed_hist = [t for t in asset_hist if t.get("status") == "EXPIRED"]
-t_cnt = sum(1 for t in closed_hist if t.get("outcome") == "TARGET HIT")
-s_cnt = sum(1 for t in closed_hist if t.get("outcome") == "SL HIT")
-win_rate = (t_cnt / len(closed_hist) * 100.0) if closed_hist else 0.0
-
-st.table(
-    pd.DataFrame(
-        [
+            contract = "LONG" if s == 1 else "SHORT"
+        rows.append(
             {
-                "Total (7d)": len(asset_hist),
-                "Target Hit": t_cnt,
-                "SL Hit": s_cnt,
-                "Win %": f"{win_rate:.1f}%",
+                "time": d.index[i + 1], "dir": "BULLISH" if s == 1 else "BEARISH", "contract": contract,
+                "entry": round(entry, 2), "sl": round(sl, 2), "target": round(tgt, 2),
+                "rr": f"1:{rr}", "score": int(score), "outcome": outcome, "R": round(R, 2),
+                "closed": d.index[exit_i] if exit_i is not None else pd.NaT,
             }
-        ]
-    )
+        )
+        if exit_i is None:
+            break
+        i = exit_i + 1
+    return pd.DataFrame(rows)
+
+
+def stats(tr: pd.DataFrame) -> dict:
+    cl = tr[tr["outcome"].isin(["TARGET HIT", "SL HIT", "TIMEOUT"])] if len(tr) else tr
+    if cl is None or len(cl) == 0:
+        return {}
+    wins, losses = cl[cl["R"] > 0]["R"], cl[cl["R"] <= 0]["R"]
+    avg_rr = cl[cl["outcome"] != "SL HIT"]["rr"].str[2:].astype(float).mean() if (cl["outcome"] == "TARGET HIT").any() else 4.0
+    return {
+        "n": len(cl),
+        "win": round(len(wins) / len(cl) * 100, 1),
+        "exp": round(cl["R"].mean(), 2),
+        "pf": round(wins.sum() / abs(losses.sum()), 2) if losses.sum() != 0 else float("inf"),
+        "be": round(100 / (1 + avg_rr), 1),
+        "net": round(cl["R"].sum(), 1),
+    }
+
+
+# ------------------------------------------------------------------ UI
+st.markdown(
+    '<div class="hero"><h1>📈 RakeshTRD — AI Multi-Asset Terminal</h1>'
+    "<p>Rule-based 1:4 / 1:5 / 1:6 signals • closed-candle only • honest backtest stats</p></div>",
+    unsafe_allow_html=True,
 )
 
-if asset_hist:
-    cols = [
-        "signal_time",
-        "timeframe",
-        "contract",
-        "entry",
-        "sl",
-        "target",
-        "rr",
-        "delta",
-        "pcr",
-        "confidence",
-        "status",
-        "outcome",
-        "closed_at",
-    ]
-    h_df = pd.DataFrame(asset_hist)
-    for col in cols:
-        if col not in h_df.columns:
-            h_df[col] = "-"
-    st.dataframe(h_df[cols], use_container_width=True, hide_index=True)
-else:
-    st.caption(f"{selected_asset} ke liye pichle 7 din ka koi trade history record nahi hai.")
+with st.sidebar:
+    st.header("⚙️ Controls")
+    asset = st.selectbox("Market", list(ASSETS.keys()))
+    tf = st.selectbox("Timeframe", TIMEFRAMES, index=2)
+    min_score = st.slider("Min signal score", 65, 95, 78, help="Zyada = kam lekin strong signals")
+    st.caption("Chart har 60 sec me auto-refresh hota hai.")
+
+
+@st.fragment(run_every=60)
+def dashboard(asset: str, tf: str, min_score: int):
+    cfg = ASSETS[asset]
+    raw = load_ohlcv(cfg["yf"], tf, cfg["nse"])
+    if raw.empty or len(raw) < 80:
+        st.error("Live data nahi mila (market band ho sakta hai ya yfinance down hai). Thodi der baad try karo.")
+        return
+
+    d = add_signals(add_indicators(raw, load_htf(cfg["yf"])), min_score, cfg["nse"])
+    d.attrs["has_vol"] = raw["volume"].sum() > 0
+    trades = simulate(d, cfg)
+
+    live = float(d["close"].iloc[-1])
+    if fetch_ltp is not None and cfg["token"]:
+        try:
+            v = float(fetch_ltp(cfg["exchange"], cfg["tsym"], cfg["token"]))
+            live = v if v > 0 else live
+        except Exception:
+            pass
+    prev = float(d["close"].iloc[-2])
+    last = d.iloc[-1]
+
+    m = st.columns(5)
+    m[0].metric(f"{asset}", f"{live:,.2f}", f"{live - prev:+.2f} ({(live / prev - 1) * 100:+.2f}%)")
+    m[1].metric("Trend (1h)", {1: "🟢 Up", -1: "🔴 Down", 0: "—"}[int(last["htf"])])
+    m[2].metric("ADX", f"{last['adx']:.1f}")
+    m[3].metric("RSI", f"{last['rsi']:.1f}")
+    m[4].metric("Live Score", f"{int(last['score'])}/100")
+
+    # ---------- active signal card
+    active = trades[trades["outcome"] == "OPEN"].tail(1) if len(trades) else trades
+    if len(active):
+        a = active.iloc[0]
+        cls = "bull" if a["dir"] == "BULLISH" else "bear"
+        icon = "🟢" if cls == "bull" else "🔴"
+        st.markdown(
+            f"""<div class="sig {cls}"><div class="tag">ACTIVE SIGNAL • {a['time'].strftime('%d %b, %I:%M %p IST')}</div>
+<div class="big">{icon} {a['dir']} — {asset} {a['contract']}</div>
+<div class="grid">
+<div class="cell"><small>Entry (underlying)</small><b>{a['entry']:,}</b></div>
+<div class="cell"><small>Stop Loss</small><b>{a['sl']:,}</b></div>
+<div class="cell"><small>Target</small><b>{a['target']:,}</b></div>
+<div class="cell"><small>Risk:Reward</small><b>{a['rr']}</b></div>
+<div class="cell"><small>Signal Score</small><b>{a['score']}</b></div></div>
+<div class="note" style="margin-top:8px">Levels underlying/futures price par hain. Option premium alag chalta hai — strike sirf ATM suggestion hai.</div></div>""",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            '<div class="sig none"><div class="tag">NO ACTIVE SIGNAL</div>'
+            '<div class="big">⏸️ Wait — setup abhi ready nahi</div>'
+            '<div class="note">Sideways market, kam score, ya higher-timeframe trend se match nahi. Force trade mat karo.</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    # ---------- chart
+    v = d.tail(150)
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.75, 0.25], vertical_spacing=0.03)
+    fig.add_trace(go.Candlestick(x=v.index, open=v["open"], high=v["high"], low=v["low"], close=v["close"],
+                                 increasing_line_color="#10b981", decreasing_line_color="#ef4444", name=asset), 1, 1)
+    fig.add_trace(go.Scatter(x=v.index, y=v["ema20"], name="EMA20", line=dict(width=1.2, color="#38bdf8")), 1, 1)
+    fig.add_trace(go.Scatter(x=v.index, y=v["ema45"], name="EMA45", line=dict(width=1.4, color="#f59e0b")), 1, 1)
+    fig.add_trace(go.Scatter(x=v.index, y=v["vwap"], name="VWAP", line=dict(width=1.2, dash="dot", color="#a78bfa")), 1, 1)
+    fig.add_trace(go.Scatter(x=v.index, y=v["rsi"], name="RSI", line=dict(color="#22d3ee", width=1.3)), 2, 1)
+    fig.add_hline(y=70, line_dash="dot", line_color="#ef4444", row=2, col=1)
+    fig.add_hline(y=30, line_dash="dot", line_color="#10b981", row=2, col=1)
+    if len(trades):
+        t = trades[trades["time"] >= v.index[0]]
+        for dr, sym, col in (("BULLISH", "triangle-up", "#10b981"), ("BEARISH", "triangle-down", "#ef4444")):
+            tt = t[t["dir"] == dr]
+            fig.add_trace(go.Scatter(x=tt["time"], y=tt["entry"], mode="markers", name=f"{dr} entry",
+                                     marker=dict(symbol=sym, size=13, color=col, line=dict(width=1, color="white"))), 1, 1)
+    if len(active):
+        a = active.iloc[0]
+        for y, col, nm in ((a["entry"], "#e5e7eb", "Entry"), (a["sl"], "#ef4444", "SL"), (a["target"], "#10b981", "Target")):
+            fig.add_hline(y=y, line_dash="dash", line_color=col, annotation_text=nm, row=1, col=1)
+    fig.update_layout(template="plotly_dark", height=560, xaxis_rangeslider_visible=False,
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      margin=dict(l=8, r=8, t=10, b=8), legend=dict(orientation="h", y=1.04))
+    st.plotly_chart(fig, use_container_width=True)
+
+    # ---------- honest stats
+    st.subheader("📊 Backtest Report (loaded data par)")
+    s = stats(trades)
+    if s:
+        k = st.columns(5)
+        k[0].metric("Closed Trades", s["n"])
+        k[1].metric("Win Rate", f"{s['win']}%", f"Breakeven {s['be']}%", delta_color="off")
+        k[2].metric("Expectancy (R)", s["exp"])
+        k[3].metric("Profit Factor", s["pf"])
+        k[4].metric("Net (R)", s["net"])
+        verdict = "✅ Edge dikh raha hai" if s["exp"] > 0 and s["n"] >= 15 else "⚠️ Abhi edge prove nahi hua (sample kam ya expectancy negative)"
+        st.caption(f"{verdict}. 1:4 RR me sirf ~20% win rate par breakeven hota hai, par losing streaks lambi hoti hain.")
+    else:
+        st.info("Abhi tak koi closed trade nahi — score slider kam karke dekho.")
+
+    st.subheader("🧾 7-Day Trade History")
+    if len(trades):
+        cut = datetime.now(IST) - timedelta(days=7)
+        h7 = trades[trades["time"] >= cut].iloc[::-1].copy()
+        h7["time"] = h7["time"].dt.strftime("%d %b %I:%M %p")
+        h7["closed"] = h7["closed"].dt.strftime("%d %b %I:%M %p").fillna("-")
+        st.dataframe(h7, use_container_width=True, hide_index=True)
+    st.caption("⚠️ Educational tool hai, financial advice nahi. Pehle paper trade karo; past backtest future guarantee nahi.")
+
+
+dashboard(asset, tf, min_score)
