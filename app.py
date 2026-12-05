@@ -1,62 +1,66 @@
+import json
+import math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
-import streamlit.components.v1 as components
 import yfinance as yf
-from plotly.subplots import make_subplots
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import roc_auc_score
 
 IST = ZoneInfo("Asia/Kolkata")
-TIMEFRAMES = ["5m", "10m", "15m", "30m", "45m"]
-LEVELS = {"Low": 4, "Mid": 5, "High": 6}  # SMC checklist me kitne points (6 me se) chahiye
-HORIZON = 24  # AI label: itne candles me T1 mila ya SL
+DB_FILE = "rakesh_trades.json"
+VALID_MIN = 240       # trade kitni der valid (minutes)
+HORIZON = 24          # AI label horizon (candles)
+LEVELS = {"Low": 4, "Mid": 5, "High": 6}
 
-ASSETS = {
-    "Bitcoin": {"yf": "BTC-USD", "tv": "BINANCE:BTCUSDT", "type": "FUTURE", "step": 100, "nse": False},
-    "ETH": {"yf": "ETH-USD", "tv": "BINANCE:ETHUSDT", "type": "FUTURE", "step": 10, "nse": False},
-    "Nifty": {"yf": "^NSEI", "tv": "NSE:NIFTY", "type": "OPTION", "step": 50, "nse": True},
-    "Sensex": {"yf": "^BSESN", "tv": "BSE:SENSEX", "type": "OPTION", "step": 100, "nse": True},
+MARKETS = {
+    "Nifty": dict(yf="^NSEI", kind="nse", chain="NIFTY", nse=True, lot=75),
+    "Bank Nifty": dict(yf="^NSEBANK", kind="nse", chain="BANKNIFTY", nse=True, lot=30),
+    "Sensex": dict(yf="^BSESN", kind="none", chain=None, nse=True, lot=20),
+    "Bitcoin": dict(yf="BTC-USD", kind="delta", chain="BTC", nse=False, lot=0.001),
+    "ETH": dict(yf="ETH-USD", kind="delta", chain="ETH", nse=False, lot=0.01),
 }
-TV_INTERVAL = {"5m": "5", "10m": "5", "15m": "15", "30m": "30", "45m": "45"}
-
 FEATS = ["rsi", "adx", "atr_pct", "d_ema20", "d_ema100", "bb_pos", "macd_n", "st", "htf", "range_x",
          "ret1", "ret3", "hour", "buy_score", "sell_score", "vol_f"]
 
-st.set_page_config(page_title="Rakesh AI SMC Terminal", page_icon="📈", layout="wide")
-
+st.set_page_config(page_title="Rakesh TRD", page_icon="📈", layout="centered")
 st.markdown(
     """
 <style>
 .stApp {background:#0b0e14; color:#e6edf7;}
-.block-container {padding-top:1rem; max-width:1300px;}
-.hero {padding:16px 22px; border-radius:16px; margin-bottom:12px;
-  background:linear-gradient(120deg,#1d4ed8 0%,#6366f1 55%,#a855f7 100%); box-shadow:0 10px 30px rgba(99,102,241,.3);}
-.hero h1 {margin:0; color:#fff; font-size:1.6rem;} .hero p {margin:2px 0 0; color:#e0e7ff; font-size:.88rem;}
-div[data-testid="stMetric"] {background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.08); padding:10px 12px; border-radius:12px;}
-.sig {padding:18px 22px; border-radius:16px; margin:6px 0 12px; border:1px solid rgba(255,255,255,.12);}
-.sig.bull {background:linear-gradient(135deg,rgba(16,185,129,.28),rgba(5,46,35,.6)); box-shadow:0 0 28px rgba(16,185,129,.22);}
-.sig.bear {background:linear-gradient(135deg,rgba(239,68,68,.28),rgba(60,10,10,.6)); box-shadow:0 0 28px rgba(239,68,68,.22);}
-.sig.none {background:rgba(255,255,255,.04);}
-.sig .tag {font-size:.72rem; letter-spacing:2px; opacity:.8;} .sig .big {font-size:1.7rem; font-weight:800; margin:2px 0 10px;}
-.grid {display:grid; grid-template-columns:repeat(auto-fit,minmax(115px,1fr)); gap:9px;}
-.cell {background:rgba(0,0,0,.3); border-radius:11px; padding:9px 11px;} .cell small {opacity:.65; display:block;} .cell b {font-size:1.05rem;}
-.note {font-size:.76rem; opacity:.65;}
-table.tvt {border-collapse:collapse; width:100%; font-size:.92rem;}
-table.tvt th {background:#1d4ed8; color:#fff; padding:7px; text-align:center;}
-table.tvt td {background:#2a2e39; border:1px solid #434651; padding:6px 10px; text-align:center;}
-table.tvt td.g {background:#2e7d4f;} table.tvt td.r {background:#b94a48;} table.tvt td.b {background:#1d4ed8; font-weight:700;}
+.block-container {padding-top:1rem; max-width:820px;}
+h1.t {text-align:center; margin:0 0 10px; font-weight:800; letter-spacing:1px;
+  background:linear-gradient(90deg,#38bdf8,#a78bfa); -webkit-background-clip:text; -webkit-text-fill-color:transparent;}
+.bt {font-size:.74rem; letter-spacing:2px; opacity:.6; margin-bottom:4px;}
+.px {font-size:2.3rem; font-weight:800; line-height:1.1;}
+.up {color:#26a69a;} .dn {color:#ef5350;} .mut {opacity:.65; font-size:.8rem;}
+.tiles {display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin:8px 0;}
+.tile {background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.08); border-radius:12px; padding:8px 10px;}
+.tile small {opacity:.6; display:block; font-size:.7rem;} .tile b {font-size:1rem;}
+.card {border-radius:16px; padding:14px 16px; margin:10px 0; border:1px solid rgba(255,255,255,.12);}
+.card.c {background:linear-gradient(135deg,rgba(16,185,129,.22),rgba(5,46,35,.55));}
+.card.p {background:linear-gradient(135deg,rgba(239,68,68,.22),rgba(60,10,10,.55));}
+.card.w {background:rgba(255,255,255,.04);}
+.card .nm {font-size:1.05rem; font-weight:800;}
+.card .buy {font-size:1.6rem; font-weight:800; margin:2px 0 6px;}
+.row {display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-top:6px;}
+.cell {background:rgba(0,0,0,.3); border-radius:10px; padding:6px 8px; text-align:center;}
+.cell small {opacity:.6; display:block; font-size:.66rem;} .cell b {font-size:.92rem;}
+.chip {display:inline-block; padding:2px 10px; border-radius:20px; font-size:.75rem; font-weight:700; margin-left:6px;}
+.chip.g {background:#14532d;} .chip.r {background:#7f1d1d;} .chip.y {background:#713f12;} .chip.b {background:#1e3a8a;}
+.vt {font-size:.82rem; opacity:.85; margin-top:6px;}
 </style>
 """,
     unsafe_allow_html=True,
 )
 
 
-# ================================================================== DATA
+# ================================================================== LIVE RATE + CANDLES
 def _prep(raw: pd.DataFrame) -> pd.DataFrame:
     if raw is None or raw.empty:
         return pd.DataFrame()
@@ -68,9 +72,24 @@ def _prep(raw: pd.DataFrame) -> pd.DataFrame:
     return d.sort_index()
 
 
+@st.cache_data(ttl=20, show_spinner=False)
+def live_quote(sym: str):
+    try:
+        t = yf.Ticker(sym)
+        m = t.history(period="1d", interval="1m")
+        if m.empty:
+            m = t.history(period="5d", interval="5m")
+        dd = t.history(period="5d", interval="1d")
+        last, ts = float(m["Close"].iloc[-1]), m.index[-1]
+        prev = float(dd["Close"].iloc[-2]) if (len(dd) >= 2 and dd.index[-1].date() == ts.date()) else float(dd["Close"].iloc[-1])
+        return dict(price=last, prev=prev, high=float(m["High"].max()), low=float(m["Low"].min()), ts=ts.tz_convert(IST) if ts.tzinfo else ts)
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=60, show_spinner=False)
-def load_ohlcv(asset: str, tf: str) -> pd.DataFrame:
-    cfg, mins = ASSETS[asset], int(tf[:-1])
+def load_ohlcv(market: str, tf: str) -> pd.DataFrame:
+    cfg, mins = MARKETS[market], int(tf[:-1])
     base_m, days = (5, 30) if mins in (5, 10) else (15, 59)
     try:
         d = _prep(yf.download(cfg["yf"], period=f"{days}d", interval=f"{base_m}m", progress=False))
@@ -80,10 +99,9 @@ def load_ohlcv(asset: str, tf: str) -> pd.DataFrame:
         return d
     if mins not in (5, 15):
         d = (d.resample(f"{mins}min", offset="15min" if cfg["nse"] else "0min")
-             .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
-             .dropna(subset=["close"]))
+             .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna(subset=["close"]))
     if len(d) and d.index[-1] + timedelta(minutes=mins) > datetime.now(IST):
-        d = d.iloc[:-1]  # sirf closed candles
+        d = d.iloc[:-1]
     return d
 
 
@@ -99,7 +117,14 @@ def load_htf(symbol: str) -> pd.Series:
     return pd.Series(np.where(e20 > e50, 1, -1), index=d.index).shift(1)
 
 
-# ================================================================== SMC FEATURES (6-point setup)
+def market_open(cfg: dict) -> bool:
+    if not cfg["nse"]:
+        return True
+    n = datetime.now(IST)
+    return n.weekday() < 5 and (9, 15) <= (n.hour, n.minute) <= (15, 30)
+
+
+# ================================================================== INDICATORS + SMC
 def supertrend(h, l, c, atr, mult=3.0) -> np.ndarray:
     hl2 = (h + l) / 2
     ub, lb, cc = (hl2 + mult * atr).to_numpy(), (hl2 - mult * atr).to_numpy(), c.to_numpy()
@@ -126,75 +151,53 @@ def add_features(d: pd.DataFrame, htf: pd.Series, nse: bool) -> pd.DataFrame:
     o, h, l, c = d["open"], d["high"], d["low"], d["close"]
     has_vol = d["volume"].sum() > 0
     day = d.index.date
-
     for s in (9, 20, 100):
         d[f"ema{s}"] = c.ewm(span=s, adjust=False).mean()
     tp = (h + l + c) / 3
     w = d["volume"] if has_vol else pd.Series(1.0, index=d.index)
     d["vwap"] = (tp * w).groupby(day).cumsum() / w.groupby(day).cumsum()
-
     delta = c.diff()
     ag = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     al = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean().replace(0, np.nan)
     d["rsi"] = (100 - 100 / (1 + ag / al)).fillna(50)
     macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
     d["macd_hist"] = macd - macd.ewm(span=9, adjust=False).mean()
-
     tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
     atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
     d["atr"] = atr
     d["st"] = supertrend(h, l, c, tr.ewm(alpha=1 / 10, adjust=False).mean(), 3.0)
-
     up, dn = h.diff(), -l.diff()
     pdm = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=d.index)
     mdm = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=d.index)
     pdi, mdi = 100 * pdm.ewm(alpha=1 / 14, adjust=False).mean() / atr, 100 * mdm.ewm(alpha=1 / 14, adjust=False).mean() / atr
-    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
-    d["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0)
+    d["adx"] = (100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)).ewm(alpha=1 / 14, adjust=False).mean().fillna(0)
 
-    # Bollinger (20,2)
     ma, sd = c.rolling(20).mean(), c.rolling(20).std()
     d["bb_up"], d["bb_lo"] = ma + 2 * sd, ma - 2 * sd
     d["bb_w"] = 4 * sd / ma
-    d["bb_ok"] = d["bb_w"] > d["bb_w"].rolling(100, min_periods=30).quantile(0.25)  # chop filter
+    d["bb_ok"] = d["bb_w"] > d["bb_w"].rolling(100, min_periods=30).quantile(0.25)
     d["bb_pos"] = ((c - ma) / (2 * sd.replace(0, np.nan))).fillna(0)
 
-    # Market structure: confirmed swing high / low (3 left, 3 right, no look-ahead)
     sh = h.shift(3).where(h.shift(3) == h.rolling(7).max()).ffill()
     sl_ = l.shift(3).where(l.shift(3) == l.rolling(7).min()).ffill()
     lvl_hi, lvl_lo = sh.shift(1), sl_.shift(1)
-
-    bos_dn = (c < lvl_lo) & (c.shift() >= lvl_lo.shift())          # structure break neeche
-    bos_up = (c > lvl_hi) & (c.shift() <= lvl_hi.shift())          # structure break upar
-    sweep_hi = (h > lvl_hi) & (c < lvl_hi)                         # liquidity sweep upar (sell)
-    sweep_lo = (l < lvl_lo) & (c > lvl_lo)                         # liquidity sweep neeche (buy)
-    fvg_dn = (l.shift(2) - h) > 0.2 * atr                          # bearish imbalance
-    fvg_up = (l - h.shift(2)) > 0.2 * atr                          # bullish imbalance
+    bos_dn = (c < lvl_lo) & (c.shift() >= lvl_lo.shift())
+    bos_up = (c > lvl_hi) & (c.shift() <= lvl_hi.shift())
+    sweep_hi, sweep_lo = (h > lvl_hi) & (c < lvl_hi), (l < lvl_lo) & (c > lvl_lo)
+    fvg_dn, fvg_up = (l.shift(2) - h) > 0.2 * atr, (l - h.shift(2)) > 0.2 * atr
     rej_dn = _recent(h >= d["bb_up"], 4) & (c < d["bb_up"]) & (c < o)
     rej_up = _recent(l <= d["bb_lo"], 4) & (c > d["bb_lo"]) & (c > o)
-
     htf_s = htf.reindex(d.index, method="ffill").fillna(0) if len(htf) else pd.Series(0, index=d.index)
     d["htf"] = htf_s
     slope = d["ema100"] - d["ema100"].shift(5)
-
-    sell_pts = pd.concat([
-        (c < d["ema100"]) & (slope < 0) & (htf_s != 1),            # 1 Trend
-        rej_dn,                                                      # 2 Bollinger rejection
-        _recent(bos_dn, 6),                                          # 3 BOS
-        _recent(sweep_hi, 6),                                        # 4 Liquidity sweep
-        _recent(fvg_dn, 6),                                          # 5 FVG
-        (d["rsi"] < 50) & (d["macd_hist"] < 0) & (d["adx"] >= 20),  # 6 Momentum
-    ], axis=1)
-    buy_pts = pd.concat([
-        (c > d["ema100"]) & (slope > 0) & (htf_s != -1),
-        rej_up, _recent(bos_up, 6), _recent(sweep_lo, 6), _recent(fvg_up, 6),
-        (d["rsi"] > 50) & (d["macd_hist"] > 0) & (d["adx"] >= 20),
-    ], axis=1)
+    sell_pts = pd.concat([(c < d["ema100"]) & (slope < 0) & (htf_s != 1), rej_dn, _recent(bos_dn, 6), _recent(sweep_hi, 6),
+                          _recent(fvg_dn, 6), (d["rsi"] < 50) & (d["macd_hist"] < 0) & (d["adx"] >= 20)], axis=1)
+    buy_pts = pd.concat([(c > d["ema100"]) & (slope > 0) & (htf_s != -1), rej_up, _recent(bos_up, 6), _recent(sweep_lo, 6),
+                         _recent(fvg_up, 6), (d["rsi"] > 50) & (d["macd_hist"] > 0) & (d["adx"] >= 20)], axis=1)
     for k, name in enumerate(["trend", "bb", "bos", "sweep", "fvg", "mom"]):
         d[f"sell_{name}"], d[f"buy_{name}"] = sell_pts.iloc[:, k].to_numpy(), buy_pts.iloc[:, k].to_numpy()
     d["sell_score"], d["buy_score"] = sell_pts.sum(axis=1).astype(int), buy_pts.sum(axis=1).astype(int)
 
-    # AI features
     d["atr_pct"] = atr / c
     d["d_ema20"], d["d_ema100"] = (c - d["ema20"]) / atr, (c - d["ema100"]) / atr
     d["macd_n"] = d["macd_hist"] / atr
@@ -205,23 +208,22 @@ def add_features(d: pd.DataFrame, htf: pd.Series, nse: bool) -> pd.DataFrame:
     return d
 
 
-# ================================================================== AI LAYER (walk-forward, no leakage)
+# ================================================================== AI (walk-forward)
 def make_labels(d: pd.DataFrame):
-    o, h, l = d["open"].to_numpy(), d["high"].to_numpy(), d["low"].to_numpy()
-    atr = d["atr"].to_numpy()
+    o, h, l, atr = d["open"].to_numpy(), d["high"].to_numpy(), d["low"].to_numpy(), d["atr"].to_numpy()
     n = len(d)
     yl, ys = np.full(n, np.nan), np.full(n, np.nan)
     for i in range(n - 1 - HORIZON):
         e = o[i + 1]
         risk = max(1.2 * atr[i], e * 0.0012)
         rl = rs = 0.0
-        for j in range(i + 1, i + 1 + HORIZON):  # long
+        for j in range(i + 1, i + 1 + HORIZON):
             if l[j] <= e - risk:
                 break
             if h[j] >= e + risk:
                 rl = 1.0
                 break
-        for j in range(i + 1, i + 1 + HORIZON):  # short
+        for j in range(i + 1, i + 1 + HORIZON):
             if h[j] >= e + risk:
                 break
             if l[j] <= e - risk:
@@ -238,14 +240,14 @@ def ai_predict(d: pd.DataFrame):
     b = np.linspace(0, n, K + 1).astype(int)
     pl, ps = np.full(n, np.nan), np.full(n, np.nan)
     for k in range(2, K):
-        tr_end = b[k] - HORIZON  # purge: label overlap nahi
+        tr_end = b[k] - HORIZON
         for y, out in ((yl, pl), (ys, ps)):
             idx = np.arange(0, max(tr_end, 0))
             idx = idx[~np.isnan(y[idx])]
-            if len(idx) < 300 or len(np.unique(y[idx])) < 2:
+            if len(idx) < 200 or len(np.unique(y[idx])) < 2:
                 continue
-            m = HistGradientBoostingClassifier(max_depth=3, learning_rate=0.05, max_iter=150,
-                                               min_samples_leaf=40, l2_regularization=1.0, random_state=7)
+            m = HistGradientBoostingClassifier(max_depth=3, learning_rate=0.05, max_iter=150, min_samples_leaf=40,
+                                               l2_regularization=1.0, random_state=7)
             m.fit(X[idx], y[idx])
             out[b[k]:b[k + 1]] = m.predict_proba(X[b[k]:b[k + 1]])[:, 1]
     d = d.copy()
@@ -254,17 +256,21 @@ def ai_predict(d: pd.DataFrame):
     for nm, y, p in (("long", yl, pl), ("short", ys, ps)):
         mk = ~np.isnan(p) & ~np.isnan(y)
         info[nm] = {"auc": float(roc_auc_score(y[mk], p[mk])) if mk.sum() > 100 and len(np.unique(y[mk])) > 1 else float("nan"),
-                    "base": float(np.nanmean(y[mk])) if mk.sum() else float("nan"), "n": int(mk.sum())}
+                    "n": int(mk.sum())}
     return d, info
 
 
-@st.cache_data(show_spinner="🤖 AI model train ho raha hai (naye candle par hi)...")
-def compute_all(asset: str, tf: str, last_ts: str, _raw: pd.DataFrame, _htf: pd.Series):
-    base = add_features(_raw, _htf, ASSETS[asset]["nse"])
-    return ai_predict(base)
+@st.cache_data(show_spinner=False)
+def feat_cached(market: str, tf: str, last_ts: str, _raw, _htf):
+    return add_features(_raw, _htf, MARKETS[market]["nse"])
 
 
-# ================================================================== SIGNALS + SIMULATION
+@st.cache_data(show_spinner="🤖 AI model train ho raha hai...")
+def ai_cached(market: str, tf: str, last_ts: str, _raw, _htf):
+    return ai_predict(feat_cached(market, tf, last_ts, _raw, _htf))
+
+
+# ================================================================== SIGNALS + BACKTEST
 def add_signals(d: pd.DataFrame, min_score: int, nse: bool, ai_on: bool, ai_thr: float) -> pd.DataFrame:
     d = d.copy()
     buy, sell = d["buy_score"].to_numpy(), d["sell_score"].to_numpy()
@@ -273,22 +279,22 @@ def add_signals(d: pd.DataFrame, min_score: int, nse: bool, ai_on: bool, ai_thr:
     dr = pd.Series(dirn, index=d.index)
     htf_ok = (d["htf"] == 0) | (d["htf"] == dr)
     mod = d.index.hour * 60 + d.index.minute
-    session_ok = pd.Series(((mod >= 570) & (mod <= 885)) if nse else True, index=d.index)  # 9:30-14:45
+    session_ok = pd.Series(((mod >= 570) & (mod <= 885)) if nse else True, index=d.index)
     ok = (dr != 0) & (score >= min_score) & htf_ok & d["bb_ok"] & session_ok & (d["adx"] >= 18)
     d["ai_p"] = np.where(dirn == 1, d["p_long"], np.where(dirn == -1, d["p_short"], np.nan))
-    if ai_on:
-        ok = ok & (d["ai_p"] >= ai_thr)  # NaN = False
+    if ai_on and d["ai_p"].notna().any():
+        ok = ok & (d["ai_p"] >= ai_thr)
     d["dir"], d["score"] = dirn, score
     d["signal"] = np.where(ok, dirn, 0)
     return d
 
 
-def simulate(d: pd.DataFrame, cfg: dict, max_hold: int = 60, max_daily_sl: int = 2) -> pd.DataFrame:
+def simulate(d: pd.DataFrame, mins: int, max_daily_sl: int = 2) -> pd.DataFrame:
+    max_hold = max(4, VALID_MIN // mins)
     o, h, l, c = (d[k].to_numpy() for k in ("open", "high", "low", "close"))
     sig, atrs, n = d["signal"].to_numpy(), d["atr"].to_numpy(), len(d)
     TR, FR = (1.0, 2.0, 3.0), 1 / 3
     i, rows, sl_count = 120, [], {}
-
     while i < n - 1:
         dkey = d.index[i].date()
         if sig[i] == 0 or sl_count.get(dkey, 0) >= max_daily_sl:
@@ -301,11 +307,9 @@ def simulate(d: pd.DataFrame, cfg: dict, max_hold: int = 60, max_daily_sl: int =
         tg = [entry + s * risk * k for k in TR]
         cur_sl, hits, R, outcome, exit_i = entry - s * risk, [False] * 3, 0.0, "OPEN", None
         end = min(n, i + 1 + max_hold)
-
         for j in range(i + 1, end):
-            if (l[j] <= cur_sl) if s == 1 else (h[j] >= cur_sl):  # SL pehle (conservative)
-                rem = 1 - FR * sum(hits)
-                R += rem * (cur_sl - entry) * s / risk
+            if (l[j] <= cur_sl) if s == 1 else (h[j] >= cur_sl):
+                R += (1 - FR * sum(hits)) * (cur_sl - entry) * s / risk
                 outcome = "SL HIT" if not hits[0] else ("T1 + BE" if not hits[1] else "T2 + T1 stop")
                 exit_i = j
                 break
@@ -313,10 +317,7 @@ def simulate(d: pd.DataFrame, cfg: dict, max_hold: int = 60, max_daily_sl: int =
                 if not hits[k] and ((h[j] >= tg[k]) if s == 1 else (l[j] <= tg[k])):
                     hits[k] = True
                     R += FR * TR[k]
-                    if k == 0:
-                        cur_sl = entry          # T1 ke baad SL = entry (capital safe)
-                    elif k == 1:
-                        cur_sl = tg[0]          # T2 ke baad SL = T1
+                    cur_sl = entry if k == 0 else (tg[0] if k == 1 else cur_sl)
             if all(hits):
                 outcome, exit_i = "T3 HIT", j
                 break
@@ -325,22 +326,13 @@ def simulate(d: pd.DataFrame, cfg: dict, max_hold: int = 60, max_daily_sl: int =
                 exit_i = end - 1
                 R += (1 - FR * sum(hits)) * (c[exit_i] - entry) * s / risk
                 outcome = "TIMEOUT"
-
         if outcome == "SL HIT":
             sl_count[dkey] = sl_count.get(dkey, 0) + 1
-        atm = int(round(entry / cfg["step"]) * cfg["step"])
-        contract = f"{atm} {'CE' if s == 1 else 'PE'}" if cfg["type"] == "OPTION" else ("LONG" if s == 1 else "SHORT")
         ai_p = d["ai_p"].iloc[i]
-        rows.append({
-            "time": d.index[i + 1], "dir": "BULLISH" if s == 1 else "BEARISH", "contract": contract,
-            "tag": "VIP" if d["score"].iloc[i] >= 5 else "STD", "score": int(d["score"].iloc[i]),
-            "ai_p": None if ai_p != ai_p else round(float(ai_p), 3),
-            "entry": round(entry, 2), "sl": round(entry - s * risk, 2),
-            "t1": round(tg[0], 2), "t2": round(tg[1], 2), "t3": round(tg[2], 2),
-            "risk_unit": risk, "outcome": outcome, "R": round(R, 2),
-            "h1": hits[0], "h2": hits[1], "h3": hits[2],
-            "closed": d.index[exit_i] if exit_i is not None else pd.NaT,
-        })
+        rows.append({"time": d.index[i + 1], "dir": "BULLISH" if s == 1 else "BEARISH", "score": int(d["score"].iloc[i]),
+                     "ai_p": None if ai_p != ai_p else round(float(ai_p), 3), "entry": round(entry, 2),
+                     "sl": round(entry - s * risk, 2), "t1": round(tg[0], 2), "t2": round(tg[1], 2), "t3": round(tg[2], 2),
+                     "risk_unit": float(risk), "outcome": outcome, "R": round(R, 2), "h1": hits[0], "h2": hits[1], "h3": hits[2]})
         if exit_i is None:
             break
         i = exit_i + 1
@@ -353,217 +345,526 @@ def stats(tr: pd.DataFrame) -> dict:
     cl = tr[tr["outcome"] != "OPEN"]
     if not len(cl):
         return {}
-    gain, loss = cl[cl["R"] > 0]["R"].sum(), abs(cl[cl["R"] < 0]["R"].sum())
     cum = cl["R"].cumsum()
-    return {
-        "n": len(cl), "t1": int(cl["h1"].sum()), "t2": int(cl["h2"].sum()), "t3": int(cl["h3"].sum()),
-        "sl": int((cl["outcome"] == "SL HIT").sum()), "win": int((cl["R"] > 0).sum()),
-        "exp": round(cl["R"].mean(), 2), "net": round(cl["R"].sum(), 1),
-        "pf": round(gain / loss, 2) if loss > 0 else float("inf"),
-        "dd": round((cum - cum.cummax()).min(), 1),
-    }
+    return {"n": len(cl), "t1": round(cl["h1"].mean() * 100, 1), "t2": round(cl["h2"].mean() * 100, 1),
+            "sl": round((cl["outcome"] == "SL HIT").mean() * 100, 1), "exp": round(cl["R"].mean(), 2),
+            "net": round(cl["R"].sum(), 1), "dd": round((cum - cum.cummax()).min(), 1)}
 
 
-def tv_table(s: dict) -> str:
-    n = s["n"]
-    pct = lambda x: f"{x / n * 100:.1f}%"
-    rows = [("Total trades", n, "100%", ""), ("T1 reached", s["t1"], pct(s["t1"]), "g"), ("T2 reached", s["t2"], pct(s["t2"]), "g"),
-            ("T3 reached", s["t3"], pct(s["t3"]), "g"), ("SL Hit (full loss)", s["sl"], pct(s["sl"]), "r")]
-    body = "".join(f"<tr><td>{a}</td><td class='{c}'>{b}</td><td class='{c}'>{p}</td></tr>" for a, b, p, c in rows)
-    body += f"<tr><td class='b'>Profit trades</td><td class='b'>{s['win']}</td><td class='b'>{pct(s['win'])}</td></tr>"
-    return f"<table class='tvt'><tr><th colspan=3>Rakesh AI SMC v1</th></tr>{body}</table>"
+# ================================================================== OPTION CHAIN + GREEKS
+def _ncdf(x):
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
 
 
-def tv_widget(symbol: str, interval: str):
-    html = f"""<div class="tradingview-widget-container" style="height:560px"><div id="tv" style="height:560px"></div>
-<script src="https://s3.tradingview.com/tv.js"></script>
-<script>new TradingView.widget({{"autosize":true,"symbol":"{symbol}","interval":"{interval}","timezone":"Asia/Kolkata",
-"theme":"dark","style":"1","locale":"en","enable_publishing":false,"allow_symbol_change":true,"container_id":"tv"}});</script></div>"""
-    components.html(html, height=570)
+def _npdf(x):
+    return math.exp(-0.5 * x * x) / math.sqrt(2 * math.pi)
 
 
-def ask_claude(prompt: str) -> str:
+def bs_greeks(S, K, T, iv, cp, r=0.065):
+    if not (S > 0 and K > 0 and T > 0 and iv > 0):
+        return (np.nan,) * 4
+    sq = iv * math.sqrt(T)
+    d1 = (math.log(S / K) + (r + 0.5 * iv * iv) * T) / sq
+    d2 = d1 - sq
+    gamma = _npdf(d1) / (S * sq)
+    vega = S * _npdf(d1) * math.sqrt(T) / 100
+    if cp == "CE":
+        delta = _ncdf(d1)
+        theta = (-S * _npdf(d1) * iv / (2 * math.sqrt(T)) - r * K * math.exp(-r * T) * _ncdf(d2)) / 365
+    else:
+        delta = _ncdf(d1) - 1
+        theta = (-S * _npdf(d1) * iv / (2 * math.sqrt(T)) + r * K * math.exp(-r * T) * _ncdf(-d2)) / 365
+    return delta, gamma, theta, vega
+
+
+def _f(x, default=np.nan):
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=st.secrets["anthropic_key"])
-        r = client.messages.create(model="claude-sonnet-5-5", max_tokens=600, messages=[{"role": "user", "content": prompt}])
-        return r.content[0].text
+        v = float(x)
+        return v if v == v else default
+    except Exception:
+        return default
+
+
+NSE_H = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+         "Accept": "application/json, text/plain, */*", "Accept-Language": "en-US,en;q=0.9", "Referer": "https://www.nseindia.com/option-chain"}
+
+
+def parse_nse(js: dict):
+    recs = js["records"]
+    spot, rows = float(recs["underlyingValue"]), []
+    for it in recs["data"]:
+        for typ in ("CE", "PE"):
+            o = it.get(typ)
+            if not o:
+                continue
+            rows.append(dict(expiry=pd.to_datetime(it["expiryDate"], format="%d-%b-%Y"), strike=float(it["strikePrice"]), type=typ,
+                             ltp=_f(o.get("lastPrice"), 0), bid=_f(o.get("bidprice"), 0), ask=_f(o.get("askPrice"), 0),
+                             oi=_f(o.get("openInterest"), 0), oi_chg=_f(o.get("changeinOpenInterest"), 0),
+                             volume=_f(o.get("totalTradedVolume"), 0), iv=_f(o.get("impliedVolatility"), 0),
+                             delta=np.nan, gamma=np.nan, theta=np.nan, vega=np.nan))
+    return pd.DataFrame(rows), spot
+
+
+def parse_delta(js: dict):
+    rows, spot = [], np.nan
+    for t in js.get("result", []):
+        try:
+            p = t["symbol"].split("-")
+            if p[0] not in ("C", "P"):
+                continue
+            g, q = t.get("greeks") or {}, t.get("quotes") or {}
+            iv = _f(q.get("mark_iv"), 0)
+            iv = iv * 100 if 0 < iv < 3 else iv
+            spot = _f(t.get("spot_price"), spot)
+            rows.append(dict(expiry=pd.to_datetime(p[3], format="%d%m%y"), strike=float(p[2]), type="CE" if p[0] == "C" else "PE",
+                             ltp=_f(t.get("mark_price"), 0), bid=_f(q.get("best_bid"), 0), ask=_f(q.get("best_ask"), 0),
+                             oi=_f(t.get("oi"), 0), oi_chg=0.0, volume=_f(t.get("volume"), 0), iv=iv,
+                             delta=_f(g.get("delta")), gamma=_f(g.get("gamma")), theta=_f(g.get("theta")), vega=_f(g.get("vega"))))
+        except Exception:
+            continue
+    return pd.DataFrame(rows), spot
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_chain(market: str):
+    cfg = MARKETS[market]
+    if cfg["kind"] == "none":
+        return dict(ok=False, err="Is market ka option chain source nahi hai (Nifty/Bank Nifty/BTC/ETH use karo).")
+    try:
+        if cfg["kind"] == "nse":
+            s = requests.Session()
+            s.get("https://www.nseindia.com/option-chain", headers=NSE_H, timeout=8)
+            r = s.get(f"https://www.nseindia.com/api/option-chain-indices?symbol={cfg['chain']}", headers=NSE_H, timeout=10)
+            df, spot = parse_nse(r.json())
+            src = "NSE (delay ho sakta hai)"
+        else:
+            r = requests.get("https://api.india.delta.exchange/v2/tickers",
+                             params={"contract_types": "call_options,put_options", "underlying_asset_symbols": cfg["chain"]}, timeout=10)
+            df, spot = parse_delta(r.json())
+            src = "Delta Exchange India"
+        if df.empty:
+            return dict(ok=False, err="Option chain khali aaya.")
+        return dict(ok=True, df=df, spot=spot, src=src, kind=cfg["kind"], ts=datetime.now(IST))
     except Exception as e:
-        return f"AI Analyst abhi available nahi ({type(e).__name__}). Secrets me anthropic_key aur requirements me anthropic add karo."
+        return dict(ok=False, err=f"Live option chain nahi mila ({type(e).__name__}). NSE cloud servers ko block kar sakta hai.")
 
 
-# ===== UI =====
-st.markdown('<div class="hero"><h1>📈 Rakesh AI SMC Terminal</h1>'
-            "<p>SMC 6-point setup • T1/T2/T3 • breakeven protection • walk-forward AI filter • TradingView chart</p></div>",
-            unsafe_allow_html=True)
-
-with st.sidebar:
-    st.header("⚙️ Controls")
-    asset = st.selectbox("Market", list(ASSETS.keys()))
-    tf = st.selectbox("Timeframe", TIMEFRAMES, index=2)
-    level = st.select_slider("Setup Strictness (SMC points)", options=list(LEVELS.keys()), value="Mid",
-                             help="Low=4/6, Mid=5/6 (VIP), High=6/6")
-    st.subheader("🤖 AI Filter")
-    ai_on = st.toggle("AI probability filter", value=True)
-    ai_thr = st.slider("AI min probability (T1)", 0.40, 0.75, 0.50, 0.01)
-    st.subheader("💰 Capital Protection")
-    capital = st.number_input("Capital", min_value=1000.0, value=100000.0, step=5000.0)
-    risk_pct = st.slider("Risk per trade (%)", 0.25, 2.0, 1.0, 0.25)
-    max_sl = st.slider("Daily SL limit", 1, 4, 2)
-    st.caption("Chart har 60 sec me refresh hota hai.")
+def prep_expiry(ch: dict, expiry: pd.Timestamp, spot: float) -> pd.DataFrame:
+    df = ch["df"][ch["df"]["expiry"] == expiry].copy()
+    close_h = (15, 30) if ch["kind"] == "nse" else (17, 30)
+    exp_dt = expiry.to_pydatetime().replace(hour=close_h[0], minute=close_h[1], tzinfo=IST)
+    T = max((exp_dt - datetime.now(IST)).total_seconds() / (365 * 86400), 1e-6)
+    df.attrs["T"], df.attrs["spot"], df.attrs["kind"] = T, spot, ch["kind"]
+    if ch["kind"] == "nse":
+        g = [bs_greeks(spot, r.strike, T, r.iv / 100, r.type) for r in df.itertuples()]
+        df[["delta", "gamma", "theta", "vega"]] = np.array(g, dtype=float)
+    df["px"] = np.where(df["ask"] > 0, df["ask"], df["ltp"])
+    df["spread"] = np.where((df["ask"] > 0) & (df["bid"] > 0), (df["ask"] - df["bid"]) / df["ltp"].replace(0, np.nan), np.nan)
+    return df
 
 
-@st.fragment(run_every=60)
-def dashboard(asset, tf, level, ai_on, ai_thr, capital, risk_pct, max_sl):
-    cfg, mins = ASSETS[asset], int(tf[:-1])
-    raw = load_ohlcv(asset, tf)
-    if raw.empty or len(raw) < 400:
-        st.error("Data nahi mila ya kam hai (market band ho sakta hai). Thodi der baad try karo.")
-        return
-    base, info = compute_all(asset, tf, str(raw.index[-1]), raw, load_htf(cfg["yf"]))
-    d = add_signals(base, LEVELS[level], cfg["nse"], ai_on, ai_thr)
-    trades = simulate(d, cfg, max_daily_sl=max_sl)
-    s = stats(trades)
-    last = d.iloc[-1]
-    live, prev = float(last["close"]), float(d["close"].iloc[-2])
+def pick_expiry(ch: dict, kind: str) -> list:
+    exps = sorted(ch["df"]["expiry"].unique())
+    return [pd.Timestamp(e) for e in exps][:6]
 
-    m = st.columns(5)
-    m[0].metric(asset, f"{live:,.2f}", f"{live - prev:+.2f} ({(live / prev - 1) * 100:+.2f}%)")
-    m[1].metric("SMC Score", f"B {int(last['buy_score'])}/6 • S {int(last['sell_score'])}/6")
-    m[2].metric("1h Trend", {1: "🟢 Up", -1: "🔴 Down", 0: "—"}[int(last["htf"])])
-    m[3].metric("ADX", f"{last['adx']:.1f}")
-    pl, ps = last["p_long"], last["p_short"]
-    m[4].metric("AI P(T1) L/S", "—" if pl != pl else f"{pl * 100:.0f}% / {ps * 100:.0f}%")
 
-    t_chart, t_tv, t_rep, t_hist = st.tabs(["📈 AI Chart", "📺 TradingView", "📊 Report", "🧾 History"])
+def default_expiry_idx(exps: list, kind: str) -> int:
+    close_h = (15, 30) if kind == "nse" else (17, 30)
+    for i, e in enumerate(exps):
+        dt = e.to_pydatetime().replace(hour=close_h[0], minute=close_h[1], tzinfo=IST)
+        if (dt - datetime.now(IST)).total_seconds() > 36 * 3600:  # expiry-day decay se bacho
+            return i
+    return 0
 
-    with t_chart:
-        active = trades[trades["outcome"] == "OPEN"].tail(1) if len(trades) else trades
-        if len(active):
-            a = active.iloc[0]
-            cls, icon = ("bull", "🟢") if a["dir"] == "BULLISH" else ("bear", "🔴")
-            risk_amt = capital * risk_pct / 100
-            units = int(risk_amt / a["risk_unit"]) if a["risk_unit"] else 0
-            aip = "—" if a["ai_p"] is None else f"{a['ai_p'] * 100:.0f}%"
-            st.markdown(
-                f"""<div class="sig {cls}"><div class="tag">ACTIVE • {a['time'].strftime('%d %b, %I:%M %p IST')}</div>
-<div class="big">{icon} {a['tag']} {'BUY' if cls == 'bull' else 'SELL'} SETUP ({a['score']}/6) — {asset} {a['contract']}</div>
-<div class="grid"><div class="cell"><small>Entry</small><b>{a['entry']:,}</b></div>
-<div class="cell"><small>Stop Loss</small><b>{a['sl']:,}</b></div>
-<div class="cell"><small>T1 (1R)</small><b>{a['t1']:,}</b></div>
-<div class="cell"><small>T2 (2R)</small><b>{a['t2']:,}</b></div>
-<div class="cell"><small>T3 (3R)</small><b>{a['t3']:,}</b></div>
-<div class="cell"><small>AI P(T1)</small><b>{aip}</b></div>
-<div class="cell"><small>Max loss</small><b>{risk_amt:,.0f}</b></div>
-<div class="cell"><small>Units</small><b>{units:,}</b></div></div>
-<div class="note" style="margin-top:8px"><b>Plan:</b> 1/3 position T1 par book karo → SL entry par → 1/3 T2 par → SL T1 par → baaki T3. Options me lots = units ÷ lot size.</div></div>""",
-                unsafe_allow_html=True)
+
+def chain_summary(df: pd.DataFrame, spot: float) -> dict:
+    ce, pe = df[df["type"] == "CE"], df[df["type"] == "PE"]
+    pcr = pe["oi"].sum() / max(ce["oi"].sum(), 1)
+    res = float(ce.loc[ce["oi"].idxmax(), "strike"]) if len(ce) else np.nan
+    sup = float(pe.loc[pe["oi"].idxmax(), "strike"]) if len(pe) else np.nan
+    ks = sorted(df["strike"].unique())
+    pain = {k: sum(max(0, k - r.strike) * r.oi if r.type == "CE" else max(0, r.strike - k) * r.oi for r in df.itertuples()) for k in ks}
+    mp = min(pain, key=pain.get) if pain else np.nan
+    atm = df.iloc[(df["strike"] - spot).abs().argsort()[:2]]
+    return dict(pcr=float(pcr), support=sup, resistance=res, max_pain=mp, atm_iv=float(atm["iv"].mean()),
+                oi_bias=float(pe["oi_chg"].sum() - ce["oi_chg"].sum()), has_chg=bool((df["oi_chg"] != 0).any()))
+
+
+def prem_at(row, spot, level, mins, day_min):
+    dS = level - spot
+    p = row["px"] + row["delta"] * dS + 0.5 * row["gamma"] * dS * dS - abs(row["theta"]) * (mins / day_min)
+    return max(p, 0.05 * row["px"])
+
+
+def rank_options(df: pd.DataFrame, spot: float, side: int, lv: dict, hold_min: float, top: int = 3) -> list:
+    typ = "CE" if side == 1 else "PE"
+    day_min = 375.0 if df.attrs.get("kind") == "nse" else 1440.0
+    c = df[(df["type"] == typ) & (df["px"] > 0) & (df["iv"] > 0) & df["delta"].notna() & df["gamma"].notna() & (df["oi"] > 0)].copy()
+    c = c[(c["delta"].abs() >= 0.28) & (c["delta"].abs() <= 0.80)]
+    if c.empty:
+        return []
+    c["spread_f"] = c["spread"].fillna(0.05)
+    c = c[c["spread_f"] <= 0.12]
+    if c.empty:
+        return []
+    recs = []
+    for _, r in c.iterrows():
+        p = {k: prem_at(r, spot, lv[k], hold_min * f, day_min) for k, f in (("entry", 0), ("sl", .5), ("t1", .5), ("t2", 1.0), ("t3", 1.5))}
+        recs.append(p)
+    P = pd.DataFrame(recs, index=c.index)
+    c["roi1"] = P["t1"] / c["px"] - 1
+    c["loss"] = (1 - P["sl"] / c["px"]).clip(lower=0.05)
+    c["rr"] = c["roi1"] / c["loss"]
+    c["theta_b"] = c["theta"].abs() / c["px"]
+    rk = lambda s: s.rank(pct=True)
+    s_delta = 1 - ((c["delta"].abs() - 0.55).abs() / 0.30).clip(upper=1)
+    s_liq = 0.5 * rk(np.log1p(c["oi"])) + 0.3 * rk(np.log1p(c["volume"])) + 0.2 * (1 - rk(c["spread_f"]))
+    c["score"] = 100 * (0.22 * s_delta + 0.22 * rk(c["rr"]) + 0.16 * (1 - rk(c["theta_b"])) + 0.25 * s_liq + 0.15 * rk(c["roi1"]))
+    out = []
+    for idx, r in c.sort_values("score", ascending=False).head(top).iterrows():
+        out.append(dict(strike=float(r["strike"]), type=typ, expiry=str(r["expiry"].date()), px=float(r["px"]), ltp=float(r["ltp"]),
+                        delta=float(r["delta"]), gamma=float(r["gamma"]), theta=float(r["theta"]), vega=float(r["vega"]), iv=float(r["iv"]),
+                        oi=float(r["oi"]), oi_chg=float(r["oi_chg"]), volume=float(r["volume"]),
+                        spread=None if r["spread"] != r["spread"] else float(r["spread"]), score=float(r["score"]),
+                        **{f"p_{k}": float(P.loc[idx, k]) for k in P.columns}))
+    return out
+
+
+# ================================================================== TREND / VOTES
+def votes_from_row(r) -> list:
+    v = []
+
+    def add(n, val, x):
+        v.append({"Indicator": n, "Value": val, "Vote": int(x)})
+    e9, e20, e100 = r["ema9"], r["ema20"], r["ema100"]
+    add("EMA 9/20/100", f"{e9:,.0f}/{e20:,.0f}/{e100:,.0f}", 1 if e9 > e20 > e100 else -1 if e9 < e20 < e100 else 0)
+    add("VWAP", f"{r['close']:,.0f} vs {r['vwap']:,.0f}", 1 if r["close"] > r["vwap"] else -1)
+    add("Supertrend", "Buy" if r["st"] == 1 else "Sell", r["st"])
+    add("RSI", f"{r['rsi']:.0f}", 1 if r["rsi"] >= 55 else -1 if r["rsi"] <= 45 else 0)
+    add("MACD", f"{r['macd_hist']:+.2f}", 1 if r["macd_hist"] > 0 else -1)
+    add("Bollinger", f"{r['bb_pos']:+.2f}", -1 if r["bb_pos"] > 0.9 else 1 if r["bb_pos"] < -0.9 else 0)
+    add("SMC (BOS/Sweep/FVG)", f"B{int(r['buy_score'])}/S{int(r['sell_score'])}", np.sign(r["buy_score"] - r["sell_score"]))
+    add("1h Trend", {1: "Up", -1: "Down", 0: "—"}[int(r["htf"])], r["htf"])
+    return v
+
+
+def tally(v: list):
+    b, s = sum(1 for x in v if x["Vote"] > 0), sum(1 for x in v if x["Vote"] < 0)
+    return b, s, (b - s) / max(1, b + s)
+
+
+def tf_trend(market: str) -> float:
+    cfg, vals = MARKETS[market], []
+    htf = load_htf(cfg["yf"])
+    for tf in ("5m", "15m", "30m"):
+        raw = load_ohlcv(market, tf)
+        if raw.empty or len(raw) < 150:
+            continue
+        f = feat_cached(market, tf, str(raw.index[-1]), raw, htf)
+        vals.append(tally(votes_from_row(f.iloc[-1]))[2])
+    return float(np.mean(vals)) if vals else 0.0
+
+
+# ================================================================== TRADE TRACKING (history DB)
+def _py(o):
+    return o.item() if hasattr(o, "item") else str(o)
+
+
+def db_load() -> list:
+    try:
+        with open(DB_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def db_save(rows: list):
+    try:
+        with open(DB_FILE, "w", encoding="utf-8") as f:
+            json.dump(rows, f, default=_py)
+    except Exception:
+        pass
+
+
+def evaluate(rec: dict, c5: pd.DataFrame) -> dict:
+    s = 1 if rec["dir"] == "BULLISH" else -1
+    entry, sl = rec["entry"], rec["sl"]
+    risk = abs(entry - sl)
+    tg, TR, FR = [rec["t1"], rec["t2"], rec["t3"]], (1.0, 2.0, 3.0), 1 / 3
+    t0, t_end = pd.Timestamp(rec["time"]), pd.Timestamp(rec["valid_till"])
+    seg = c5[c5.index >= t0]
+    cur_sl, hits, R, prev_close = sl, [False] * 3, 0.0, entry
+
+    def out(status, outcome, final, closed=None):
+        return dict(status=status, outcome=outcome, final=final, R=round(R, 2), h1=hits[0], h2=hits[1], h3=hits[2],
+                    closed=None if closed is None else pd.Timestamp(closed).isoformat())
+    for ts, row in seg.iterrows():
+        if ts >= t_end:
+            R += (1 - FR * sum(hits)) * (prev_close - entry) * s / risk
+            return out("TIMEOUT", "TIMEOUT", True, ts)
+        hi, lo = row["high"], row["low"]
+        if (lo <= cur_sl) if s == 1 else (hi >= cur_sl):
+            R += (1 - FR * sum(hits)) * (cur_sl - entry) * s / risk
+            lab = "SL HIT" if not hits[0] else ("T1 HIT (BE)" if not hits[1] else "T2 HIT")
+            return out(lab, lab, True, ts)
+        for k in range(3):
+            if not hits[k] and ((hi >= tg[k]) if s == 1 else (lo <= tg[k])):
+                hits[k] = True
+                R += FR * TR[k]
+                cur_sl = entry if k == 0 else (tg[0] if k == 1 else cur_sl)
+        if all(hits):
+            return out("T3 HIT", "T3 HIT", True, ts)
+        prev_close = row["close"]
+    lab = "ACTIVE" + (" · T1 ✔" if hits[0] and not hits[1] else " · T1 ✔ T2 ✔" if hits[1] else "")
+    return out(lab, "ACTIVE", False)
+
+
+def new_record(market, tf, mins, r, opts):
+    t = pd.Timestamp(r["time"])
+    vt = t + timedelta(minutes=VALID_MIN)
+    if MARKETS[market]["nse"]:
+        vt = min(vt, t.replace(hour=15, minute=15, second=0))
+        if vt <= t:
+            vt = t + timedelta(minutes=2 * mins)
+    return dict(id=f"{market}|{tf}|{t.isoformat()}", asset=market, tf=tf, time=t.isoformat(), dir=r["dir"], score=int(r["score"]),
+                ai_p=r["ai_p"], entry=float(r["entry"]), sl=float(r["sl"]), t1=float(r["t1"]), t2=float(r["t2"]), t3=float(r["t3"]),
+                risk_unit=float(r["risk_unit"]), entry_till=(t + timedelta(minutes=2 * mins)).isoformat(), valid_till=vt.isoformat(),
+                opts=opts, status="ACTIVE", outcome="ACTIVE", final=False, R=0.0, h1=False, h2=False, h3=False, closed=None)
+
+
+def fmt_t(x) -> str:
+    return pd.Timestamp(x).tz_convert(IST).strftime("%d %b %I:%M %p") if x else "-"
+
+
+# ================================================================== UI HELPERS
+def option_card(o: dict, side: int, nm: str, lot: float, risk_amt: float, tag: str = "") -> str:
+    cls = "c" if side == 1 else "p"
+    ex = pd.Timestamp(o["expiry"]).strftime("%d %b")
+    loss_u = max(o["px"] - o["p_sl"], 1e-9)
+    lots = int(risk_amt / (loss_u * lot)) if lot else 0
+    spread = "-" if o["spread"] is None else f"{o['spread'] * 100:.1f}%"
+    return f"""<div class="card {cls}"><div class="nm">{nm} {o['strike']:,.0f} {o['type']} · {ex} {tag}</div>
+<div class="buy">BUY ≈ {o['px']:,.2f} <span class="mut">(abhi LTP {o['ltp']:,.2f})</span></div>
+<div class="row"><div class="cell"><small>SL</small><b>{o['p_sl']:,.2f}</b></div><div class="cell"><small>T1</small><b>{o['p_t1']:,.2f}</b></div>
+<div class="cell"><small>T2</small><b>{o['p_t2']:,.2f}</b></div><div class="cell"><small>T3</small><b>{o['p_t3']:,.2f}</b></div></div>
+<div class="row"><div class="cell"><small>Delta</small><b>{o['delta']:+.2f}</b></div><div class="cell"><small>Gamma</small><b>{o['gamma']:.4f}</b></div>
+<div class="cell"><small>Theta/din</small><b>{o['theta']:,.2f}</b></div><div class="cell"><small>Vega</small><b>{o['vega']:,.2f}</b></div></div>
+<div class="row"><div class="cell"><small>IV</small><b>{o['iv']:.1f}%</b></div><div class="cell"><small>OI</small><b>{o['oi']:,.0f}</b></div>
+<div class="cell"><small>OI chg</small><b>{o['oi_chg']:+,.0f}</b></div><div class="cell"><small>Spread</small><b>{spread}</b></div></div>
+<div class="vt">Option score {o['score']:.0f}/100 · T1 par ≈ {(o['p_t1'] / o['px'] - 1) * 100:+.0f}% · SL par ≈ {(o['p_sl'] / o['px'] - 1) * 100:.0f}% · Lots (risk budget se): <b>{lots}</b></div></div>"""
+
+
+# ================================================================== APP
+st.markdown('<h1 class="t">Rakesh TRD</h1>', unsafe_allow_html=True)
+
+with st.container(border=True):
+    st.markdown('<div class="bt">1 · MARKET</div>', unsafe_allow_html=True)
+    c1, c2 = st.columns([3, 2])
+    market = c1.selectbox("Market", list(MARKETS.keys()), label_visibility="collapsed")
+    n_trades = c2.radio("Kitne trade", [1, 2, 3], horizontal=True, help="Kitne option-trade card dikhane hain")
+    with st.expander("⚙️ Advanced"):
+        level = st.select_slider("Setup strictness", options=list(LEVELS.keys()), value="Mid", help="Low=4/6, Mid=5/6, High=6/6 SMC points")
+        ai_on = st.toggle("AI probability filter", value=True)
+        ai_thr = st.slider("AI min probability", 0.40, 0.75, 0.50, 0.01)
+        capital = st.number_input("Capital", min_value=1000.0, value=100000.0, step=5000.0)
+        risk_pct = st.slider("Risk per trade (%)", 0.25, 2.0, 1.0, 0.25)
+        max_sl = st.slider("Daily SL limit", 1, 4, 2)
+        lot = st.number_input("Lot / contract size (exchange se confirm karo)", min_value=0.0001, value=float(MARKETS[market]["lot"]),
+                              key=f"lot_{market}", format="%.4f")
+
+
+@st.fragment(run_every=30)
+def app(market, n_trades, level, ai_on, ai_thr, capital, risk_pct, max_sl, lot):
+    cfg = MARKETS[market]
+    risk_amt = capital * risk_pct / 100
+
+    # ---------------------------------------------------- 2 · LIVE RATE
+    q = live_quote(cfg["yf"])
+    with st.container(border=True):
+        st.markdown('<div class="bt">2 · LIVE RATE</div>', unsafe_allow_html=True)
+        if q:
+            chg, pct = q["price"] - q["prev"], (q["price"] / q["prev"] - 1) * 100
+            cl = "up" if chg >= 0 else "dn"
+            st.markdown(f"""<div class="px {cl}">{q['price']:,.2f}</div><div class="{cl}">{chg:+,.2f} ({pct:+.2f}%)
+<span class="chip {'g' if market_open(cfg) else 'r'}">{'MARKET OPEN' if market_open(cfg) else 'MARKET CLOSED'}</span></div>
+<div class="tiles"><div class="tile"><small>Day High</small><b>{q['high']:,.2f}</b></div><div class="tile"><small>Day Low</small><b>{q['low']:,.2f}</b></div>
+<div class="tile"><small>Update</small><b>{q['ts'].strftime('%I:%M:%S %p')}</b></div></div>""", unsafe_allow_html=True)
         else:
-            st.markdown('<div class="sig none"><div class="tag">NO ACTIVE SETUP</div><div class="big">⏸️ Wait — setup poora nahi</div>'
-                        '<div class="note">SMC points, AI probability ya trend filter match nahi. Force trade mat karo.</div></div>',
-                        unsafe_allow_html=True)
+            st.warning("Live rate nahi mila. Thodi der baad try karo.")
 
-        v = d.tail(160)
-        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.78, 0.22], vertical_spacing=0.02)
-        fig.add_trace(go.Scatter(x=v.index, y=v["bb_up"], line=dict(width=0.8, color="rgba(45,212,191,.8)"), name="BB up", showlegend=False), 1, 1)
-        fig.add_trace(go.Scatter(x=v.index, y=v["bb_lo"], line=dict(width=0.8, color="rgba(168,85,247,.8)"), fill="tonexty",
-                                 fillcolor="rgba(168,85,247,.10)", name="BB low", showlegend=False), 1, 1)
-        fig.add_trace(go.Candlestick(x=v.index, open=v["open"], high=v["high"], low=v["low"], close=v["close"],
-                                     increasing_line_color="#26a69a", decreasing_line_color="#ef5350", name=asset), 1, 1)
-        fig.add_trace(go.Scatter(x=v.index, y=v["ema100"], name="EMA100", line=dict(width=2, color="#2962ff")), 1, 1)
-        fig.add_trace(go.Scatter(x=v.index, y=v["rsi"], name="RSI", line=dict(color="#22d3ee", width=1.2)), 2, 1)
-        fig.add_hline(y=70, line_dash="dot", line_color="#ef5350", row=2, col=1)
-        fig.add_hline(y=30, line_dash="dot", line_color="#26a69a", row=2, col=1)
-        if len(trades):
-            t = trades[trades["time"] >= v.index[0]]
-            for dr_, sym, col, txt, pos in (("BULLISH", "triangle-up", "#26a69a", "BUY", "bottom center"),
-                                            ("BEARISH", "triangle-down", "#ef5350", "SELL", "top center")):
-                tt = t[t["dir"] == dr_]
-                fig.add_trace(go.Scatter(x=tt["time"], y=tt["entry"], mode="markers+text", text=[txt] * len(tt), textposition=pos,
-                                         textfont=dict(color=col), name=txt,
-                                         marker=dict(symbol=sym, size=14, color=col)), 1, 1)
-            lt = trades.iloc[-1]
-            if lt["time"] >= v.index[0]:
-                x0 = lt["time"]
-                x1 = (lt["closed"] if lt["closed"] == lt["closed"] else x0 + timedelta(minutes=mins * 12)) + timedelta(minutes=mins)
-                fig.add_shape(type="rect", x0=x0, x1=x1, y0=lt["entry"], y1=lt["sl"], fillcolor="rgba(239,83,80,.20)",
-                              line=dict(color="#ef5350", width=1), row=1, col=1)
-                fig.add_shape(type="rect", x0=x0, x1=x1, y0=lt["entry"], y1=lt["t3"], fillcolor="rgba(38,166,154,.15)",
-                              line=dict(color="#26a69a", width=1), row=1, col=1)
-                for y in (lt["t1"], lt["t2"]):
-                    fig.add_shape(type="line", x0=x0, x1=x1, y0=y, y1=y, line=dict(color="#ffa726", dash="dot", width=2), row=1, col=1)
-                fig.add_annotation(x=x0, y=lt["sl"], xanchor="left", yanchor="top", showarrow=False, align="left",
-                                   bgcolor="#ef5350" if lt["dir"] == "BEARISH" else "#26a69a", font=dict(color="white", size=11),
-                                   text=(f"{lt['tag']} {'SELL' if lt['dir'] == 'BEARISH' else 'BUY'} SETUP ({lt['score']}/6)<br>"
-                                         f"Entry: {lt['entry']}<br>SL: {lt['sl']}<br>T1: {lt['t1']}<br>T2: {lt['t2']}<br>T3: {lt['t3']}"),
-                                   row=1, col=1)
-        fig.update_layout(template="plotly_dark", height=620, xaxis_rangeslider_visible=False, paper_bgcolor="#0b0e14",
-                          plot_bgcolor="#0b0e14", margin=dict(l=6, r=6, t=8, b=6), legend=dict(orientation="h", y=1.03))
-        st.plotly_chart(fig, use_container_width=True)
+    # ---------------------------------------------------- chain + trend
+    ch = get_chain(market)
+    trend = tf_trend(market)
+    chain_df, summ, spot, exps = None, None, (q["price"] if q else np.nan), []
+    if ch.get("ok"):
+        exps = pick_expiry(ch, ch["kind"])
+        spot = ch["spot"] if ch["spot"] == ch["spot"] else spot
 
-        with st.expander("✅ Live SMC Checklist (abhi ki candle)"):
-            side = "buy" if last["buy_score"] >= last["sell_score"] else "sell"
-            names = {"trend": "Trend (EMA100 + 1h)", "bb": "Bollinger rejection", "bos": "Structure break (BOS)",
-                     "sweep": "Liquidity sweep", "fvg": "Imbalance (FVG)", "mom": "Momentum (RSI/MACD/ADX)"}
-            st.write(f"**Side: {side.upper()}**")
-            for k, nm in names.items():
-                st.write(("✅ " if last[f"{side}_{k}"] else "❌ ") + nm)
-
-        st.markdown("**🤖 AI Analyst (Claude)**")
-        if st.button("Is setup ko explain karo"):
-            side = "BUY" if last["buy_score"] >= last["sell_score"] else "SELL"
-            st.session_state["ai_note"] = ask_claude(
-                f"Tum ek risk-conscious trading analyst ho. Hinglish me 5-6 line me batao. Market {asset} {tf}, price {live:.2f}, "
-                f"side {side}, SMC score buy {int(last['buy_score'])}/6 sell {int(last['sell_score'])}/6, ADX {last['adx']:.1f}, "
-                f"RSI {last['rsi']:.1f}, 1h trend {int(last['htf'])}, AI P(T1) long {pl:.2f} short {ps:.2f}. "
-                "Kya strong hai, kya risky hai, aur SL kahan invalid karega. Profit ya no-loss ka koi wada mat karna.")
-        if st.session_state.get("ai_note"):
-            st.info(st.session_state["ai_note"])
-
-    with t_tv:
-        tv_widget(cfg["tv"], TV_INTERVAL[tf])
-        st.caption("Ye asli TradingView chart hai (free widget). TradingView ka data/indicator code seedha app me nahi aa sakta; "
-                   "signals upar wale AI Chart tab me hain.")
-
-    with t_rep:
-        if s:
-            c1, c2 = st.columns([1, 1.2])
-            with c1:
-                st.markdown(tv_table(s), unsafe_allow_html=True)
-            with c2:
-                k = st.columns(2)
-                k[0].metric("Expectancy (R/trade)", s["exp"])
-                k[1].metric("Net R", s["net"])
-                k[0].metric("Profit Factor", s["pf"])
-                k[1].metric("Max Drawdown (R)", s["dd"])
-                st.caption("SL Hit tabhi gina jata hai jab T1 se pehle SL laga. T1 ke baad SL entry par hota hai, isliye % 100 se zyada nahi banta.")
-            cl = trades[trades["outcome"] != "OPEN"]
-            eq = go.Figure(go.Scatter(x=cl["time"], y=cl["R"].cumsum(), mode="lines+markers", line=dict(color="#6366f1")))
-            eq.update_layout(template="plotly_dark", height=260, title="Equity curve (R)", paper_bgcolor="#0b0e14",
-                             plot_bgcolor="#0b0e14", margin=dict(l=6, r=6, t=34, b=6))
-            st.plotly_chart(eq, use_container_width=True)
-            ok = s["exp"] > 0 and s["n"] >= 20
-            st.caption("✅ Edge dikh raha hai" if ok else "⚠️ Edge prove nahi hua (trades < 20 ya expectancy negative). Is par asli paisa mat lagao.")
+    # ---------------------------------------------------- 3 · BEST OPTIONS
+    with st.container(border=True):
+        st.markdown('<div class="bt">3 · BEST OPTIONS — JALDI PAISA (LIVE GREEKS + OI)</div>', unsafe_allow_html=True)
+        if not ch.get("ok"):
+            st.warning(ch.get("err", "Option chain nahi mila."))
         else:
-            st.info("Abhi tak koi closed trade nahi — strictness Low karo ya AI filter band karke dekho.")
+            ei = default_expiry_idx(exps, ch["kind"])
+            exp_sel = st.selectbox("Expiry", exps, index=ei, format_func=lambda e: e.strftime("%d %b %Y"), key=f"exp_{market}")
+            chain_df = prep_expiry(ch, exp_sel, spot)
+            summ = chain_summary(chain_df, spot)
+            bias_oi = 1 if (summ["pcr"] > 1.1 or summ["oi_bias"] > 0) else -1 if (summ["pcr"] < 0.8 or summ["oi_bias"] < 0) else 0
+            score_tr = trend + (0.15 * bias_oi)
+            label = "🟢 Bullish" if score_tr > 0.2 else "🔴 Bearish" if score_tr < -0.2 else "🟡 Sideways"
+            st.markdown(f"""<div class="tiles"><div class="tile"><small>Market Trend</small><b>{label}</b></div>
+<div class="tile"><small>PCR</small><b>{summ['pcr']:.2f}</b></div><div class="tile"><small>ATM IV</small><b>{summ['atm_iv']:.1f}%</b></div>
+<div class="tile"><small>Support (max PE OI)</small><b>{summ['support']:,.0f}</b></div>
+<div class="tile"><small>Resistance (max CE OI)</small><b>{summ['resistance']:,.0f}</b></div>
+<div class="tile"><small>Max Pain</small><b>{summ['max_pain']:,.0f}</b></div></div>
+<div class="mut">Source: {ch['src']} · {ch['ts'].strftime('%I:%M:%S %p')}</div>""", unsafe_allow_html=True)
+            side = 1 if score_tr >= 0 else -1
+            if label.startswith("🟡"):
+                st.info("Market sideways hai — option buying me theta khata hai. Wait karna behtar.")
+            m_atr = None
+            raw15 = load_ohlcv(market, "15m")
+            if len(raw15) > 50:
+                m_atr = float(feat_cached(market, "15m", str(raw15.index[-1]), raw15, load_htf(cfg["yf"]))["atr"].iloc[-1])
+            move = 1.2 * (m_atr if m_atr else spot * 0.002)
+            lv = dict(entry=spot, sl=spot - side * move, t1=spot + side * move, t2=spot + 2 * move, t3=spot + 3 * move)
+            top = rank_options(chain_df, spot, side, lv, hold_min=90)
+            if not top:
+                st.info("Abhi liquid + sahi delta wala option nahi mila.")
+            for o in top:
+                st.markdown(option_card(o, side, market, lot, risk_amt), unsafe_allow_html=True)
+            if top:
+                st.caption("Levels = 1.2×ATR move maan kar, live delta/gamma/theta se nikale gaye (estimate).")
 
-        st.markdown("**🤖 AI Model Skill (out-of-sample)**")
-        sk = pd.DataFrame([{"Side": k.upper(), "Samples": v_["n"], "Base hit-rate": f"{v_['base'] * 100:.1f}%" if v_["n"] else "-",
-                            "AUC": "-" if v_["auc"] != v_["auc"] else round(v_["auc"], 3)} for k, v_ in info.items()])
-        st.dataframe(sk, hide_index=True, use_container_width=True)
-        st.caption("AUC 0.50 = AI ko koi edge nahi (random). 0.55+ = halka edge, 0.60+ = achha. Ye model sirf purane data se seekh kar "
-                   "agle hisse ko predict karta hai, isliye number imaandaar hai.")
-
-    with t_hist:
-        if len(trades):
-            h7 = trades[trades["time"] >= datetime.now(IST) - timedelta(days=7)].iloc[::-1].copy()
-            h7["time"] = h7["time"].dt.strftime("%d %b %I:%M %p")
-            h7["closed"] = h7["closed"].dt.strftime("%d %b %I:%M %p").fillna("-")
-            st.dataframe(h7[["time", "tag", "dir", "contract", "score", "ai_p", "entry", "sl", "t1", "t2", "t3", "outcome", "R", "closed"]],
-                         use_container_width=True, hide_index=True)
+    # ---------------------------------------------------- 4 · PREDICTION
+    with st.container(border=True):
+        st.markdown('<div class="bt">4 · PREDICTION — ALL INDICATORS</div>', unsafe_allow_html=True)
+        tf = st.radio("Timeframe", ["5m", "10m", "15m", "30m"], index=2, horizontal=True, key="tf_sel")
+        mins = int(tf[:-1])
+        raw = load_ohlcv(market, tf)
+        if raw.empty or len(raw) < 300:
+            st.error("Is timeframe ka data nahi mila (market band ho sakta hai).")
+            return
+        htf = load_htf(cfg["yf"])
+        base, info = ai_cached(market, tf, str(raw.index[-1]), raw, htf)
+        d = add_signals(base, LEVELS[level], cfg["nse"], ai_on, ai_thr)
+        last = d.iloc[-1]
+        v = votes_from_row(last)
+        if summ:
+            v.append({"Indicator": "PCR (OI)", "Value": f"{summ['pcr']:.2f}", "Vote": 1 if summ["pcr"] > 1.1 else -1 if summ["pcr"] < 0.8 else 0})
+            if summ["has_chg"]:
+                v.append({"Indicator": "OI buildup", "Value": "Put writing" if summ["oi_bias"] > 0 else "Call writing",
+                          "Vote": 1 if summ["oi_bias"] > 0 else -1})
+        pl, ps = last["p_long"], last["p_short"]
+        if pl == pl:
+            v.append({"Indicator": "AI model (T1 prob)", "Value": f"L {pl * 100:.0f}% / S {ps * 100:.0f}%",
+                      "Vote": 1 if pl > ps + 0.03 else -1 if ps > pl + 0.03 else 0})
+        b, s_, net = tally(v)
+        if last["adx"] < 18 or abs(net) < 0.35:
+            verdict, vc = "⏸️ WAIT — clear direction nahi", "w"
+        elif net > 0:
+            verdict, vc = f"🟢 BUY CALL (CE) — {b} vs {s_} indicators", "c"
         else:
-            st.info("Pichle 7 din me koi trade nahi.")
-    st.caption("⚠️ Educational tool. Koi bhi system loss ki guarantee nahi deta. Pehle paper trade karo.")
+            verdict, vc = f"🔴 BUY PUT (PE) — {s_} vs {b} indicators", "p"
+        st.markdown(f'<div class="card {vc}"><div class="nm">{verdict}</div><div class="vt">ADX {last["adx"]:.0f} · '
+                    f'SMC score B{int(last["buy_score"])}/S{int(last["sell_score"])} · sirf closed candle</div></div>', unsafe_allow_html=True)
+        tbl = pd.DataFrame(v)
+        tbl["Vote"] = tbl["Vote"].map({1: "🟢 Bull", -1: "🔴 Bear", 0: "⚪ Neutral"})
+        st.dataframe(tbl, hide_index=True, width="stretch")
+        with st.expander("📈 Chart"):
+            vv = d.tail(120)
+            fig = go.Figure(go.Candlestick(x=vv.index, open=vv["open"], high=vv["high"], low=vv["low"], close=vv["close"],
+                                           increasing_line_color="#26a69a", decreasing_line_color="#ef5350"))
+            fig.add_trace(go.Scatter(x=vv.index, y=vv["ema20"], name="EMA20", line=dict(width=1.2, color="#38bdf8")))
+            fig.add_trace(go.Scatter(x=vv.index, y=vv["ema100"], name="EMA100", line=dict(width=2, color="#2962ff")))
+            fig.add_trace(go.Scatter(x=vv.index, y=vv["vwap"], name="VWAP", line=dict(width=1, dash="dot", color="#a78bfa")))
+            fig.update_layout(template="plotly_dark", height=380, xaxis_rangeslider_visible=False, paper_bgcolor="#0b0e14",
+                              plot_bgcolor="#0b0e14", margin=dict(l=4, r=4, t=6, b=4), showlegend=False)
+            st.plotly_chart(fig, width="stretch")
+
+    # ---------------------------------------------------- trade DB sync
+    sim = simulate(d, mins, max_sl)
+    rows = db_load()
+    ids = {r["id"] for r in rows}
+    now = datetime.now(IST)
+    cutoff = now - timedelta(days=7)
+    for _, r in sim.iterrows():
+        rid = f"{market}|{tf}|{pd.Timestamp(r['time']).isoformat()}"
+        if rid in ids or pd.Timestamp(r["time"]) < cutoff:
+            continue
+        fresh = (now - pd.Timestamp(r["time"]).to_pydatetime()).total_seconds() <= 3 * mins * 60
+        opts = None
+        if fresh and chain_df is not None:
+            side_r = 1 if r["dir"] == "BULLISH" else -1
+            lv_r = dict(entry=r["entry"], sl=r["sl"], t1=r["t1"], t2=r["t2"], t3=r["t3"])
+            opts = rank_options(chain_df, spot, side_r, lv_r, hold_min=mins * 6) or None
+        rows.append(new_record(market, tf, mins, r, opts))
+    c5 = load_ohlcv(market, "5m")
+    for r in rows:
+        if r["asset"] == market and not r.get("final") and len(c5):
+            r.update(evaluate(r, c5))
+    db_save(rows)
+    mine = [r for r in rows if r["asset"] == market]
+    cur_list = sorted([r for r in mine if r["tf"] == tf], key=lambda r: r["time"])
+
+    # ---------------------------------------------------- 5 · TRADE
+    with st.container(border=True):
+        st.markdown('<div class="bt">5 · TRADE — KAB, KITNE ME, KAHAN TAK</div>', unsafe_allow_html=True)
+        if not cur_list:
+            st.markdown('<div class="card w"><div class="nm">⏳ Naya trade aane ka wait</div><div class="vt">SMC points + AI + trend sab match '
+                        'hone par yahan trade aayega. Tab tak koi trade mat lo.</div></div>', unsafe_allow_html=True)
+        else:
+            rec = cur_list[-1]
+            side = 1 if rec["dir"] == "BULLISH" else -1
+            final = rec.get("final")
+            chip = "y" if not final else ("g" if rec["status"].startswith(("T1", "T2", "T3")) else "r" if rec["status"] == "SL HIT" else "b")
+            spot_now = spot
+            entry_ok = (not final) and now <= pd.Timestamp(rec["entry_till"]).to_pydatetime() and \
+                abs(spot_now - rec["entry"]) <= 0.5 * abs(rec["entry"] - rec["sl"]) and not rec["h1"]
+            e_chip = '<span class="chip g">ENTRY VALID</span>' if entry_ok else '<span class="chip r">ENTRY WINDOW NIKAL GAYA</span>' if not final else ""
+            cc = "c" if side == 1 else "p"
+            st.markdown(f"""<div class="card {cc}"><div class="nm">{'🟢 BUY CALL (CE)' if side == 1 else '🔴 BUY PUT (PE)'} · {market} · {tf}
+<span class="chip {chip}">{rec['status']}</span>{e_chip}</div>
+<div class="row"><div class="cell"><small>Spot Entry</small><b>{rec['entry']:,.2f}</b></div><div class="cell"><small>Spot SL</small><b>{rec['sl']:,.2f}</b></div>
+<div class="cell"><small>Spot T1</small><b>{rec['t1']:,.2f}</b></div><div class="cell"><small>Spot T2</small><b>{rec['t2']:,.2f}</b></div></div>
+<div class="vt">⏰ Entry window: <b>{fmt_t(rec['time'])}</b> se <b>{fmt_t(rec['entry_till'])}</b> tak<br>
+✅ Trade valid: <b>{fmt_t(rec['time'])}</b> se <b>{fmt_t(rec['valid_till'])}</b> tak (ya SL/T2 hit hone tak) · Score {rec['score']}/6{'' if rec['ai_p'] is None else f' · AI {rec["ai_p"] * 100:.0f}%'}</div>
+<div class="vt"><b>Plan:</b> T1 par 1/3 book → SL entry par · T2 par 1/3 book → SL T1 par · baaki T3 ya timeout.</div></div>""", unsafe_allow_html=True)
+            opts = rec.get("opts")
+            if opts:
+                for k, o in enumerate(opts[:n_trades]):
+                    st.markdown(option_card(o, side, market, lot, risk_amt, tag=f"· Trade {k + 1}"), unsafe_allow_html=True)
+                st.caption("Option levels trade banne ke waqt ke live greeks se nikle (delta-gamma-theta estimate). Asli premium thoda alag ho sakta hai.")
+            else:
+                st.info("Is trade ke time option chain snapshot nahi tha, isliye option premium levels nahi hain. Upar spot levels se kaam karo.")
+
+    # ---------------------------------------------------- 6 · HISTORY
+    with st.container(border=True):
+        st.markdown('<div class="bt">6 · HISTORY (7 DIN)</div>', unsafe_allow_html=True)
+        hist = [r for r in mine if pd.Timestamp(r["time"]) >= cutoff]
+        if not hist:
+            st.caption("Abhi koi trade history nahi.")
+        else:
+            h = pd.DataFrame(hist).sort_values("time", ascending=False)
+            fin = h[h["final"] == True]  # noqa: E712
+            k = st.columns(4)
+            k[0].metric("Trades", len(h))
+            k[1].metric("T1 hit", int(h["h1"].sum()))
+            k[2].metric("T2 hit", int(h["h2"].sum()))
+            k[3].metric("SL hit", int((h["status"] == "SL HIT").sum()))
+            show = pd.DataFrame({"Time": h["time"].map(fmt_t), "TF": h["tf"], "Side": h["dir"].map({"BULLISH": "CE", "BEARISH": "PE"}),
+                                 "Entry": h["entry"], "SL": h["sl"], "T1": h["t1"], "T2": h["t2"], "Status": h["status"], "R": h["R"],
+                                 "Closed": h["closed"].map(lambda x: fmt_t(x) if x else "-")})
+            st.dataframe(show, hide_index=True, width="stretch")
+        with st.expander("📊 Backtest + AI skill (purane data par)"):
+            s_ = stats(sim)
+            if s_:
+                st.write(f"Trades **{s_['n']}** · T1 reach **{s_['t1']}%** · T2 reach **{s_['t2']}%** · SL (full) **{s_['sl']}%** · "
+                         f"Expectancy **{s_['exp']}R** · Net **{s_['net']}R** · Max DD **{s_['dd']}R**")
+                st.caption("Expectancy negative ya trades < 20 ho to is setup par asli paisa mat lagao.")
+            auc = [x["auc"] for x in info.values()]
+            st.write("AI AUC (out-of-sample): " + " / ".join("—" if a != a else f"{a:.3f}" for a in auc) + "  (0.50 = random)")
+    st.caption("Option buying me SL lagna normal hai. Koi bhi system loss ki guarantee nahi deta — risk % se hi lots lo.")
 
 
-dashboard(asset, tf, level, ai_on, ai_thr, capital, risk_pct, max_sl)
+app(market, n_trades, level, ai_on, ai_thr, capital, risk_pct, max_sl, lot)
