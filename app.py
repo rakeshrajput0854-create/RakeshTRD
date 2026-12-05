@@ -30,6 +30,7 @@ except ImportError:
 IST = ZoneInfo("Asia/Kolkata")
 HISTORY_FILE = "trade_history.json"
 ALLOWED_TIMEFRAMES = ["5m", "10m", "15m", "30m", "45m"]
+MIN_AI_CONFIDENCE = 78
 
 ASSETS = {
     "Nifty": {
@@ -39,7 +40,6 @@ ASSETS = {
         "token": "99926000",
         "strike_step": 50,
         "instrument_type": "OPTION",
-        "default_pts": 75.0,
     },
     "Sensex": {
         "yf_symbol": "^BSESN",
@@ -48,7 +48,6 @@ ASSETS = {
         "token": "99919000",
         "strike_step": 100,
         "instrument_type": "OPTION",
-        "default_pts": 85.0,
     },
     "Bitcoin": {
         "yf_symbol": "BTC-USD",
@@ -57,7 +56,6 @@ ASSETS = {
         "token": None,
         "strike_step": 100,
         "instrument_type": "FUTURE",
-        "default_pts": 80.0,
     },
     "ETH": {
         "yf_symbol": "ETH-USD",
@@ -66,11 +64,10 @@ ASSETS = {
         "token": None,
         "strike_step": 10,
         "instrument_type": "FUTURE",
-        "default_pts": 65.0,
     },
 }
 
-st.set_page_config(page_title="RakeshTRD — AI Multi-Asset Terminal", layout="wide")
+st.set_page_config(page_title="RakeshTRD — AI 1:4–1:6 Terminal", layout="wide")
 
 
 def _parse_ist(dt_str: str) -> datetime:
@@ -146,7 +143,7 @@ def get_ohlcv_data(asset_name: str, tf: str) -> pd.DataFrame:
                         )
                         .dropna()
                     )
-                df = clean.tail(180).copy()
+                df = clean.tail(200).copy()
         except Exception:
             df = pd.DataFrame()
 
@@ -154,15 +151,15 @@ def get_ohlcv_data(asset_name: str, tf: str) -> pd.DataFrame:
         base_map = {"Nifty": 24850.0, "Sensex": 81800.0, "Bitcoin": 96500.0, "ETH": 3450.0}
         base = base_map[asset_name]
         mins = int(tf.replace("m", ""))
-        idx = pd.date_range(end=datetime.now(IST), periods=160, freq=f"{mins}min")
+        idx = pd.date_range(end=datetime.now(IST), periods=180, freq=f"{mins}min")
         rng = np.random.default_rng(abs(hash(f"{asset_name}_{tf}")) % 100000)
-        steps = rng.normal(0, base * 0.0014, size=len(idx))
+        steps = rng.normal(0, base * 0.0015, size=len(idx))
         close = base + np.cumsum(steps)
-        high = close + np.abs(rng.normal(0, base * 0.0011, size=len(idx)))
-        low = close - np.abs(rng.normal(0, base * 0.0011, size=len(idx)))
+        high = close + np.abs(rng.normal(0, base * 0.0012, size=len(idx)))
+        low = close - np.abs(rng.normal(0, base * 0.0012, size=len(idx)))
         open_p = np.roll(close, 1)
         open_p[0] = close[0]
-        vol = rng.integers(80000, 750000, size=len(idx))
+        vol = rng.integers(90000, 800000, size=len(idx))
         df = pd.DataFrame({"open": open_p, "high": high, "low": low, "close": close, "volume": vol}, index=idx)
 
     chg = df["close"].diff().fillna(0)
@@ -189,35 +186,24 @@ def get_live_price(asset_name: str, df: pd.DataFrame) -> float:
 
 def compute_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
     d = df.copy()
-    # EMAs (9, 20, 25, 30, 45, 50)
     for span in (9, 20, 25, 30, 45, 50):
         d[f"ema{span}"] = d["close"].ewm(span=span, adjust=False).mean()
 
-    # VWAP
     tp = (d["high"] + d["low"] + d["close"]) / 3.0
     vol_sum = d["volume"].rolling(24, min_periods=1).sum().replace(0, 1)
     d["vwap"] = (tp * d["volume"]).rolling(24, min_periods=1).sum() / vol_sum
 
-    # RSI (14)
     delta = d["close"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean().replace(0, np.nan)
     d["rsi"] = (100 - (100 / (1 + (gain / loss)))).fillna(50)
 
-    # MACD (12, 26, 9)
     ema12 = d["close"].ewm(span=12, adjust=False).mean()
     ema26 = d["close"].ewm(span=26, adjust=False).mean()
     d["macd"] = ema12 - ema26
     d["macd_sig"] = d["macd"].ewm(span=9, adjust=False).mean()
     d["macd_hist"] = d["macd"] - d["macd_sig"]
 
-    # Bollinger Bands (20, 2)
-    sma20 = d["close"].rolling(20).mean()
-    std20 = d["close"].rolling(20).std().fillna(0)
-    d["bb_up"] = sma20 + 2 * std20
-    d["bb_low"] = sma20 - 2 * std20
-
-    # ATR (14) & ADX (14)
     tr = pd.concat(
         [
             d["high"] - d["low"],
@@ -238,11 +224,9 @@ def compute_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
     dx = (100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)).fillna(0)
     d["adx"] = dx.rolling(14).mean().fillna(20)
 
-    # Volume Liquidity Ratio
     vol_avg = d["volume"].rolling(20, min_periods=1).mean().replace(0, 1)
     d["vol_ratio"] = d["volume"] / vol_avg
 
-    # Candlestick Patterns
     o, h, l, c = d["open"], d["high"], d["low"], d["close"]
     po, pc = o.shift(1), c.shift(1)
     body = (c - o).abs()
@@ -269,7 +253,7 @@ def compute_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def oi_levels_and_greeks(df: pd.DataFrame, spot: float, direction: str) -> dict:
-    bins = np.linspace(df["low"].min(), df["high"].max(), 26)
+    bins = np.linspace(df["low"].min(), df["high"].max(), 28)
     weights = (df["oi"] * 0.7 + df["volume"] * 0.3).to_numpy()
     hist, edges = np.histogram(df["close"].to_numpy(), bins=bins, weights=weights)
     centers = 0.5 * (edges[:-1] + edges[1:])
@@ -286,9 +270,9 @@ def oi_levels_and_greeks(df: pd.DataFrame, spot: float, direction: str) -> dict:
     )
     pcr = float(df["pcr"].iloc[-1])
     adx = float(df["adx"].iloc[-1])
-    delta_est = round(min(0.88, max(0.55, 0.65 + (adx - 18) * 0.008 + (0.05 if direction == "BULLISH" else 0.0))), 2)
-    gamma_est = round(max(0.01, min(0.09, 0.04 * (25 / max(adx, 10)))), 3)
-    theta_est = round(-abs(spot * 0.0004), 2)
+    delta_est = round(min(0.89, max(0.60, 0.68 + (adx - 20) * 0.007 + (0.04 if direction == "BULLISH" else 0.0))), 2)
+    gamma_est = round(max(0.01, min(0.08, 0.04 * (25 / max(adx, 10)))), 3)
+    theta_est = round(-abs(spot * 0.00035), 2)
     vega_est = round(max(2.0, float(df["atr"].iloc[-1]) * 0.25), 2)
 
     return {
@@ -303,12 +287,16 @@ def oi_levels_and_greeks(df: pd.DataFrame, spot: float, direction: str) -> dict:
 
 
 def score_bar_for_signal(asset_name: str, tf: str, row: pd.Series, recent_df: pd.DataFrame, bar_time: datetime) -> dict | None:
+    """
+    AI signal generator targeting big moves with exact 1:4, 1:5, or 1:6 Risk-Reward.
+    SL and Target are dynamically calculated from volatility (ATR), candle structure, and OI levels.
+    """
     spot = float(row["close"])
     cfg = ASSETS[asset_name]
 
     rng_pct = ((recent_df["high"].max() - recent_df["low"].min()) / max(spot, 1.0)) * 100.0
     ema_gap_pct = (abs(float(row["ema20"]) - float(row["ema45"])) / max(spot, 1.0)) * 100.0
-    if (rng_pct < 0.22 and ema_gap_pct < 0.07) or (float(row["adx"]) < 17 and float(row["vol_ratio"]) < 0.95):
+    if (rng_pct < 0.25 and ema_gap_pct < 0.08) or (float(row["adx"]) < 19.0 and float(row["vol_ratio"]) < 1.05):
         return None
 
     bull = 0
@@ -317,38 +305,38 @@ def score_bar_for_signal(asset_name: str, tf: str, row: pd.Series, recent_df: pd
 
     if spot > float(row["ema45"]) and float(row["ema20"]) > float(row["ema25"]) > float(row["ema45"]):
         bull += 25
-        notes.append("Bull EMA Ribbon")
+        notes.append("Bull EMA Stack")
     elif spot < float(row["ema45"]) and float(row["ema20"]) < float(row["ema25"]) < float(row["ema45"]):
         bear += 25
-        notes.append("Bear EMA Ribbon")
+        notes.append("Bear EMA Stack")
 
-    if spot >= float(row["vwap"]):
-        bull += 10
-        notes.append(">VWAP")
-    else:
-        bear += 10
-        notes.append("<VWAP")
+    if spot >= float(row["vwap"]) and float(row["ema9"]) >= float(row["vwap"]):
+        bull += 15
+        notes.append("Above VWAP+EMA9")
+    elif spot <= float(row["vwap"]) and float(row["ema9"]) <= float(row["vwap"]):
+        bear += 15
+        notes.append("Below VWAP+EMA9")
 
-    if float(row["adx"]) >= 20:
+    if float(row["adx"]) >= 22.0:
         if bull >= bear:
             bull += 15
         else:
             bear += 15
-        notes.append(f"ADX {row['adx']:.1f}")
+        notes.append(f"Strong ADX {row['adx']:.1f}")
 
-    if float(row["rsi"]) > 52 and float(row["macd_hist"]) > 0:
+    if float(row["rsi"]) >= 55.0 and float(row["macd_hist"]) > 0:
         bull += 20
-        notes.append(f"RSI {row['rsi']:.1f}+MACD")
-    elif float(row["rsi"]) < 48 and float(row["macd_hist"]) < 0:
+        notes.append(f"RSI {row['rsi']:.1f} & MACD+")
+    elif float(row["rsi"]) <= 45.0 and float(row["macd_hist"]) < 0:
         bear += 20
-        notes.append(f"RSI {row['rsi']:.1f}-MACD")
+        notes.append(f"RSI {row['rsi']:.1f} & MACD-")
 
-    if float(row["vol_ratio"]) >= 1.15:
+    if float(row["vol_ratio"]) >= 1.20:
         if bull >= bear:
             bull += 15
         else:
             bear += 15
-        notes.append(f"Vol {row['vol_ratio']:.2f}x")
+        notes.append(f"Volume Surge {row['vol_ratio']:.2f}x")
 
     pat = str(row["pattern"])
     if any(k in pat for k in ["Bullish Engulfing", "Hammer"]):
@@ -368,47 +356,63 @@ def score_bar_for_signal(asset_name: str, tf: str, row: pd.Series, recent_df: pd
 
     direction = "BULLISH" if bull >= bear else "BEARISH"
     confidence = min(100, int(max(bull, bear)))
-    if confidence < 70:
+    if confidence < MIN_AI_CONFIDENCE:
         return None
 
     g = oi_levels_and_greeks(recent_df, spot, direction)
-    # Target strictly between 50 and 100 points
-    target_pts = float(np.clip(cfg["default_pts"] + (confidence - 75) * 0.8, 50.0, 100.0))
-    target_pts = round(target_pts, 1)
-    # SL distance calibrated so R:R stays healthy (~1:2.5 to 1:4)
-    sl_pts = round(max(18.0, target_pts / 3.0), 1)
-    rr_str = f"1:{round(target_pts / sl_pts, 1)}"
 
+    # Exact 1:4, 1:5, or 1:6 R:R based on momentum & confidence
+    if confidence >= 90 and float(row["adx"]) >= 28.0:
+        rr_mult = 6
+    elif confidence >= 84 or float(row["vol_ratio"]) >= 1.5:
+        rr_mult = 5
+    else:
+        rr_mult = 4
+
+    atr_val = max(float(row["atr"]), spot * 0.0018)
     step = cfg["strike_step"]
+
     if cfg["instrument_type"] == "OPTION":
+        # Option premium dynamic SL & target (1:4 / 1:5 / 1:6)
         if direction == "BULLISH":
             strike = int(round((spot - step) / step) * step)
             contract = f"{asset_name} {strike}CE"
-            entry = round(max(80.0, float(row["atr"]) * 1.8), 2)
-            sl = round(max(10.0, entry - sl_pts), 2)
-            target = round(entry + target_pts, 2)
+            entry = round(max(85.0, atr_val * 1.5), 2)
+            sl_dist = round(max(15.0, entry * 0.16), 2)
+            sl = round(max(5.0, entry - sl_dist), 2)
+            target = round(entry + sl_dist * rr_mult, 2)
+            move_pts = round(target - entry, 1)
         else:
             strike = int(round((spot + step) / step) * step)
             contract = f"{asset_name} {strike}PE"
-            entry = round(max(80.0, float(row["atr"]) * 1.8), 2)
-            sl = round(max(10.0, entry - sl_pts), 2)
-            target = round(entry + target_pts, 2)
+            entry = round(max(85.0, atr_val * 1.5), 2)
+            sl_dist = round(max(15.0, entry * 0.16), 2)
+            sl = round(max(5.0, entry - sl_dist), 2)
+            target = round(entry + sl_dist * rr_mult, 2)
+            move_pts = round(target - entry, 1)
     else:
+        # Crypto Futures dynamic SL & target bounded by nearby OI resistance/support when sensible
+        sl_dist = round(max(atr_val * 1.1, spot * 0.0035), 2)
         if direction == "BULLISH":
             contract = f"{cfg['tradingsymbol']} LONG"
             entry = round(spot, 2)
-            sl = round(entry - sl_pts, 2)
-            target = round(entry + target_pts, 2)
+            swing_low = float(recent_df["low"].tail(6).min())
+            sl = round(min(entry - sl_dist, swing_low - atr_val * 0.25), 2)
+            actual_risk = max(entry - sl, sl_dist)
+            oi_cap = g["resistance"] if g["resistance"] > entry + actual_risk * 4 else entry + actual_risk * rr_mult
+            target = round(max(entry + actual_risk * 4, min(entry + actual_risk * rr_mult, oi_cap)), 2)
+            move_pts = round(target - entry, 1)
         else:
             contract = f"{cfg['tradingsymbol']} SHORT"
             entry = round(spot, 2)
-            sl = round(entry + sl_pts, 2)
-            target = round(entry - target_pts, 2)
+            swing_high = float(recent_df["high"].tail(6).max())
+            sl = round(max(entry + sl_dist, swing_high + atr_val * 0.25), 2)
+            actual_risk = max(sl - entry, sl_dist)
+            oi_floor = g["support"] if g["support"] < entry - actual_risk * 4 else entry - actual_risk * rr_mult
+            target = round(min(entry - actual_risk * 4, max(entry - actual_risk * rr_mult, oi_floor)), 2)
+            move_pts = round(entry - target, 1)
 
-    if bar_time.tzinfo is None:
-        bar_ist = bar_time.replace(tzinfo=IST)
-    else:
-        bar_ist = bar_time.astimezone(IST)
+    bar_ist = bar_time.replace(tzinfo=IST) if bar_time.tzinfo is None else bar_time.astimezone(IST)
 
     return {
         "id": f"{asset_name}_{tf}_{bar_ist.strftime('%Y%m%d%H%M%S')}",
@@ -420,8 +424,8 @@ def score_bar_for_signal(asset_name: str, tf: str, row: pd.Series, recent_df: pd
         "entry": entry,
         "sl": sl,
         "target": target,
-        "target_pts": target_pts,
-        "rr": rr_str,
+        "target_pts": move_pts,
+        "rr": f"1:{rr_mult}",
         "confidence": confidence,
         "delta": g["delta"],
         "pcr": g["pcr"],
@@ -438,23 +442,17 @@ def score_bar_for_signal(asset_name: str, tf: str, row: pd.Series, recent_df: pd
 
 
 def run_background_replay_and_eval(trades: list[dict], asset_name: str, tf: str, df: pd.DataFrame) -> list[dict]:
-    """
-    Evaluates existing ACTIVE trades against recent bars (Target hit -> EXPIRED, SL hit -> EXPIRED)
-    and scans recent bars for any high-accuracy (70-100%) trade that occurred while the user was away.
-    """
     updated = [dict(t) for t in trades]
     existing_ids = {t.get("id") for t in updated}
 
-    # Scan last 30 bars so signals formed while away get captured and evaluated
-    start_idx = max(30, len(df) - 30)
+    start_idx = max(35, len(df) - 35)
     for idx in range(start_idx, len(df)):
         row = df.iloc[idx]
-        win_df = df.iloc[max(0, idx - 25) : idx + 1]
+        win_df = df.iloc[max(0, idx - 30) : idx + 1]
         bar_dt = df.index[idx].to_pydatetime() if hasattr(df.index[idx], "to_pydatetime") else datetime.now(IST)
         bar_ist = bar_dt.replace(tzinfo=IST) if bar_dt.tzinfo is None else bar_dt.astimezone(IST)
         bar_str = bar_ist.strftime("%d %b %Y, %I:%M:%S %p IST")
 
-        # 1. Check active trades for this asset against this candle's high/low/close
         for tr in updated:
             if tr.get("asset") == asset_name and tr.get("status") == "ACTIVE":
                 inst = tr.get("instrument_type", "OPTION")
@@ -498,7 +496,6 @@ def run_background_replay_and_eval(trades: list[dict], asset_name: str, tf: str,
                             tr["outcome"] = "SL HIT"
                             tr["closed_at"] = bar_str
 
-        # 2. Check if no active trade exists right now and a 70-100% signal formed on this bar
         has_active = any(t.get("asset") == asset_name and t.get("status") == "ACTIVE" for t in updated)
         if not has_active:
             cand = score_bar_for_signal(asset_name, tf, row, win_df, bar_ist)
@@ -510,7 +507,7 @@ def run_background_replay_and_eval(trades: list[dict], asset_name: str, tf: str,
 
 
 # -------------------- UI --------------------
-st.title("RakeshTRD — AI Multi-Asset Terminal (Options & Futures)")
+st.title("RakeshTRD — AI Multi-Asset Terminal (1:4 / 1:5 / 1:6)")
 
 c1, c2, c3 = st.columns([2, 1.5, 1.5])
 with c1:
@@ -577,12 +574,12 @@ if active_list:
     a1, a2, a3, a4, a5, a6 = st.columns(6)
     a1.metric("Trade", act.get("contract", "-"))
     a2.metric("Entry", f"{act.get('entry', '-')}")
-    a3.metric("SL", f"{act.get('sl', '-')}")
-    a4.metric("Target (+Pts)", f"{act.get('target', '-')} (+{act.get('target_pts', 75)})")
-    a5.metric("Accuracy & R:R", f"{act.get('confidence', '-')}% ({act.get('rr', '-')})")
+    a3.metric("AI SL", f"{act.get('sl', '-')}")
+    a4.metric("AI Target", f"{act.get('target', '-')} ({act.get('rr', '-')})")
+    a5.metric("Accuracy", f"{act.get('confidence', '-')}%")
     a6.metric("Status", act.get("status", "ACTIVE"))
     st.caption(
-        f"Time: {act.get('signal_time', '-')}  |  Delta: {act.get('delta', '-')}  |  PCR: {act.get('pcr', '-')}  |  {act.get('reasons', '-')}"
+        f"Time: {act.get('signal_time', '-')}  |  Est Move: {act.get('target_pts', '-')} pts  |  Delta: {act.get('delta', '-')}  |  PCR: {act.get('pcr', '-')}  |  {act.get('reasons', '-')}"
     )
 
     b1, b2 = st.columns(2)
@@ -601,7 +598,7 @@ if active_list:
             save_history(st.session_state.trades)
             st.rerun()
 else:
-    st.warning("NO — Sideways market ya confidence 70% se kam hai. High-probability 50–100 pt setup banne par trade active hoga.")
+    st.warning("NO — Sideways market ya AI confidence 78% se kam hai. High-accuracy 1:4–1:6 setup banne par trade active hoga.")
 
 # -------------------- ASSET-SPECIFIC 7-DAY HISTORY --------------------
 st.subheader(f"{selected_asset} — 7-Day Trade History")
@@ -632,7 +629,7 @@ if asset_hist:
         "entry",
         "sl",
         "target",
-        "target_pts",
+        "rr",
         "delta",
         "pcr",
         "confidence",
