@@ -3,6 +3,6 @@ pandas
 numpy
 plotly
 yfinance
-# Angel One live data chahiye to neeche ki 2 lines se # hata do
-smartapi-python
-pyotp
+scikit-learn
+# optional AI Analyst (Claude) ke liye neeche wali line se # hata do:
+anthropic
