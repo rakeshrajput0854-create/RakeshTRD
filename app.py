@@ -20,6 +20,19 @@ LEVELS = {"Low": 4, "Mid": 5, "High": 6}
 IND = ("nse", "nse_eq", "bse")   # Indian exchanges (greeks IV se calculate, 15:30 close)
 IV_RICH = 1.25         # ATM IV / realized vol isse upar = option mehenga
 SUSTAIN_MIN = 20       # breakout follow-through check (minutes)
+TFS = ["5m", "10m", "15m", "30m"]
+DEDUP_MIN = 15         # same direction ke trade itne min ke andar dobara count nahi hote (sab TF milakar)
+BIG_MOVE_ATR = 2.0     # 1 ghante me itni ATR move = "bada move"
+# Setup modes: strict -> loose. Auto mode inme se target trades/din ke hisaab se chunta hai
+CONFIGS = [
+    dict(name="Quality",   min_score=5, ai_thr=0.52, families=("smc",),                        htf_strict=True),
+    dict(name="Strict+",   min_score=5, ai_thr=0.50, families=("smc", "breakout"),             htf_strict=True),
+    dict(name="Balanced",  min_score=4, ai_thr=0.50, families=("smc", "breakout", "pullback"), htf_strict=True),
+    dict(name="Balanced+", min_score=4, ai_thr=0.48, families=("smc", "breakout", "pullback"), htf_strict=True),
+    dict(name="Active",    min_score=4, ai_thr=0.46, families=("smc", "breakout", "pullback"), htf_strict=False),
+    dict(name="Active+",   min_score=3, ai_thr=0.45, families=("smc", "breakout", "pullback"), htf_strict=False),
+    dict(name="Max",       min_score=3, ai_thr=0.0,  families=("smc", "breakout", "pullback"), htf_strict=False),
+]
 
 MARKETS = {
     "Nifty": dict(yf="^NSEI", kind="nse", chain="NIFTY", nse=True, lot=0),
@@ -204,6 +217,15 @@ def add_features(d: pd.DataFrame, htf: pd.Series, nse: bool) -> pd.DataFrame:
         d[f"sell_{name}"], d[f"buy_{name}"] = sell_pts.iloc[:, k].to_numpy(), buy_pts.iloc[:, k].to_numpy()
     d["sell_score"], d["buy_score"] = sell_pts.sum(axis=1).astype(int), buy_pts.sum(axis=1).astype(int)
 
+    # --- extra setup families: BREAKOUT (Donchian) + TREND PULLBACK (EMA20 bounce)
+    don_hi, don_lo = h.rolling(20).max().shift(1), l.rolling(20).min().shift(1)
+    expn = _recent(((h - l) / atr.replace(0, np.nan)) >= 1.0, 2)
+    near = (c - d["ema20"]).abs() <= 1.8 * atr
+    d["bo_buy"] = _recent(c > don_hi, 2) & (d["st"] == 1) & (c > d["vwap"]) & expn & near & (d["htf"] != -1)
+    d["bo_sell"] = _recent(c < don_lo, 2) & (d["st"] == -1) & (c < d["vwap"]) & expn & near & (d["htf"] != 1)
+    d["pb_buy"] = (d["st"] == 1) & (d["ema9"] > d["ema20"]) & _recent(l <= d["ema20"], 3) & (c > d["ema20"]) & (c > o) & (d["adx"] >= 20) & (d["htf"] != -1)
+    d["pb_sell"] = (d["st"] == -1) & (d["ema9"] < d["ema20"]) & _recent(h >= d["ema20"], 3) & (c < d["ema20"]) & (c < o) & (d["adx"] >= 20) & (d["htf"] != 1)
+
     d["atr_pct"] = atr / c
     d["d_ema20"], d["d_ema100"] = (c - d["ema20"]) / atr, (c - d["ema100"]) / atr
     d["macd_n"] = d["macd_hist"] / atr
@@ -277,20 +299,35 @@ def ai_cached(market: str, tf: str, last_ts: str, _raw, _htf):
 
 
 # ================================================================== SIGNALS + BACKTEST
-def add_signals(d: pd.DataFrame, min_score: int, nse: bool, ai_on: bool, ai_thr: float) -> pd.DataFrame:
+def add_signals(d: pd.DataFrame, nse: bool, cf: dict) -> pd.DataFrame:
     d = d.copy()
+    n = len(d)
     buy, sell = d["buy_score"].to_numpy(), d["sell_score"].to_numpy()
-    dirn = np.where(buy > sell, 1, np.where(sell > buy, -1, 0))
-    score = np.maximum(buy, sell)
+    dirn, setup = np.zeros(n, dtype=int), np.array([""] * n, dtype=object)
+
+    def put(m, name):
+        take = (dirn == 0) & (m != 0)
+        dirn[take] = m[take]
+        setup[take] = name
+    fam = cf["families"]
+    if "smc" in fam:
+        put(np.where((buy >= cf["min_score"]) & (buy > sell), 1, np.where((sell >= cf["min_score"]) & (sell > buy), -1, 0)), "SMC")
+    if "breakout" in fam:
+        bb_, bs_ = d["bo_buy"].to_numpy(), d["bo_sell"].to_numpy()
+        put(np.where(bb_ & ~bs_, 1, np.where(bs_ & ~bb_, -1, 0)), "BREAKOUT")
+    if "pullback" in fam:
+        pb_, ps_ = d["pb_buy"].to_numpy(), d["pb_sell"].to_numpy()
+        put(np.where(pb_ & ~ps_, 1, np.where(ps_ & ~pb_, -1, 0)), "PULLBACK")
+    score = np.where(dirn == 1, buy, np.where(dirn == -1, sell, np.maximum(buy, sell)))
     dr = pd.Series(dirn, index=d.index)
-    htf_ok = (d["htf"] == 0) | (d["htf"] == dr)
+    htf_ok = ((d["htf"] == 0) | (d["htf"] == dr)) if cf["htf_strict"] else pd.Series(True, index=d.index)
     mod = d.index.hour * 60 + d.index.minute
-    session_ok = pd.Series(((mod >= 570) & (mod <= 885)) if nse else True, index=d.index)
-    ok = (dr != 0) & (score >= min_score) & htf_ok & d["bb_ok"] & session_ok & (d["adx"] >= 18)
+    session_ok = pd.Series(((mod >= 570) & (mod <= 900)) if nse else True, index=d.index)       # NSE/BSE: 9:30–15:00
+    ok = (dr != 0) & htf_ok & d["bb_ok"] & session_ok & (d["adx"] >= 18)
     d["ai_p"] = np.where(dirn == 1, d["p_long"], np.where(dirn == -1, d["p_short"], np.nan))
-    if ai_on and d["ai_p"].notna().any():
-        ok = ok & (d["ai_p"] >= ai_thr)
-    d["dir"], d["score"] = dirn, score
+    if cf.get("ai_on", True) and d["ai_p"].notna().any():
+        ok = ok & (d["ai_p"] >= cf["ai_thr"])
+    d["dir"], d["score"], d["setup"] = dirn, score, setup
     d["signal"] = np.where(ok, dirn, 0)
     return d
 
@@ -343,7 +380,8 @@ def simulate(d: pd.DataFrame, mins: int, max_daily_sl: int = 2) -> pd.DataFrame:
         rows.append({"time": d.index[i + 1], "dir": "BULLISH" if s == 1 else "BEARISH", "score": int(d["score"].iloc[i]),
                      "ai_p": None if ai_p != ai_p else round(float(ai_p), 3), "entry": round(entry, 2),
                      "sl": round(entry - s * risk, 2), "t1": round(tg[0], 2), "t2": round(tg[1], 2), "t3": round(tg[2], 2),
-                     "risk_unit": float(risk), "outcome": outcome, "R": round(R, 2), "h1": hits[0], "h2": hits[1], "h3": hits[2]})
+                     "risk_unit": float(risk), "outcome": outcome, "R": round(R, 2), "h1": hits[0], "h2": hits[1], "h3": hits[2],
+                     "setup": d["setup"].iloc[i], "closed": d.index[exit_i] if exit_i is not None else pd.NaT})
         if exit_i is None:
             break
         i = exit_i + 1
@@ -360,6 +398,49 @@ def stats(tr: pd.DataFrame) -> dict:
     return {"n": len(cl), "t1": round(cl["h1"].mean() * 100, 1), "t2": round(cl["h2"].mean() * 100, 1),
             "sl": round((cl["outcome"] == "SL HIT").mean() * 100, 1), "exp": round(cl["R"].mean(), 2),
             "net": round(cl["R"].sum(), 1), "dd": round((cum - cum.cummax()).min(), 1)}
+
+
+def merge_trades(sims: dict, max_sl: int) -> pd.DataFrame:
+    """Sab timeframe ke trades ek list me: duplicate (same dir, 15 min ke andar) hataye + din ka SL limit lagaya."""
+    parts = []
+    for tf, sdf in sims.items():
+        if len(sdf):
+            x = sdf.copy()
+            x["tf"] = tf
+            parts.append(x)
+    if not parts:
+        return pd.DataFrame()
+    allr = pd.concat(parts, ignore_index=True).sort_values("time").reset_index(drop=True)
+    acc = []
+    for _, r in allr.iterrows():
+        t = r["time"]
+        if any(a["dir"] == r["dir"] and abs((a["time"] - t).total_seconds()) < DEDUP_MIN * 60 for a in acc):
+            continue
+        sl_today = sum(1 for a in acc if a["time"].date() == t.date() and a["outcome"] == "SL HIT" and pd.notna(a["closed"]) and a["closed"] <= t)
+        if sl_today >= max_sl:
+            continue
+        acc.append(r.to_dict())
+    return pd.DataFrame(acc)
+
+
+@st.cache_data(show_spinner=False)
+def calibrate(market: str, key: str, _bases: dict, target: float, ai_on: bool, max_sl: int) -> dict:
+    """Har mode ka last-10-din ka backtest. Auto: target trades/din poora karne wala sabse strict mode."""
+    nse = MARKETS[market]["nse"]
+    end = max(b.index[-1] for b in _bases.values())
+    start = end - timedelta(days=10)
+    ref = _bases.get("5m", next(iter(_bases.values())))
+    days = max(1, len({t.date() for t in ref.index if t >= start}))
+    res = []
+    for i, cf in enumerate(CONFIGS):
+        sims = {tf: simulate(add_signals(b, nse, {**cf, "ai_on": ai_on}), int(tf[:-1]), max_sl) for tf, b in _bases.items()}
+        m = merge_trades(sims, max_sl)
+        m = m[m["time"] >= start] if len(m) else m
+        s_ = stats(m)
+        res.append(dict(i=i, name=cf["name"], n=len(m), per_day=round(len(m) / days, 1), t1=s_.get("t1"), sl=s_.get("sl"), exp=s_.get("exp")))
+    meets = [r for r in res if r["per_day"] >= target]
+    pick = meets[0]["i"] if meets else max(res, key=lambda r: r["per_day"])["i"]
+    return dict(table=res, pick=pick, met=bool(meets), days=days)
 
 
 # ================================================================== OPTION CHAIN + GREEKS
@@ -746,13 +827,40 @@ def new_record(market, tf, mins, r, opts):
         if vt <= t:
             vt = t + timedelta(minutes=2 * mins)
     return dict(id=f"{market}|{tf}|{t.isoformat()}", asset=market, tf=tf, time=t.isoformat(), dir=r["dir"], score=int(r["score"]),
-                ai_p=r["ai_p"], entry=float(r["entry"]), sl=float(r["sl"]), t1=float(r["t1"]), t2=float(r["t2"]), t3=float(r["t3"]),
+                setup=r.get("setup", ""), ai_p=r["ai_p"], entry=float(r["entry"]), sl=float(r["sl"]), t1=float(r["t1"]), t2=float(r["t2"]), t3=float(r["t3"]),
                 risk_unit=float(r["risk_unit"]), entry_till=(t + timedelta(minutes=2 * mins)).isoformat(), valid_till=vt.isoformat(),
                 opts=opts, status="ACTIVE", outcome="ACTIVE", final=False, R=0.0, h1=False, h2=False, h3=False, closed=None)
 
 
 def fmt_t(x) -> str:
-    return pd.Timestamp(x).tz_convert(IST).strftime("%d %b %I:%M %p") if x else "-"
+    if x is None or (not isinstance(x, str) and pd.isna(x)):
+        return "-"
+    try:
+        return pd.Timestamp(x).tz_convert(IST).strftime("%d %b %I:%M %p")
+    except Exception:
+        return "-"
+
+
+def big_moves(b: pd.DataFrame, merged: pd.DataFrame, days: int = 7) -> pd.DataFrame:
+    """Bade bull/bear moves (1 ghante me >= 2x ATR) aur kya unme trade mila."""
+    c, atr = b["close"], b["atr"]
+    up, dn = (c - c.shift(4)) >= BIG_MOVE_ATR * atr, (c.shift(4) - c) >= BIG_MOVE_ATR * atr
+    start = b.index[-1] - timedelta(days=days)
+    ev, last_t = [], None
+    for p in np.where((up | dn).to_numpy())[0]:
+        if p < 4:
+            continue
+        t = b.index[p]
+        if t < start or b.index[p - 4].date() != t.date() or (last_t is not None and (t - last_t) < timedelta(hours=1)):
+            continue
+        last_t = t
+        d_ = "BULLISH" if bool(up.iloc[p]) else "BEARISH"
+        cov = False
+        if len(merged):
+            m = merged[(merged["dir"] == d_) & (merged["time"] >= t - timedelta(minutes=90)) & (merged["time"] <= t + timedelta(minutes=60))]
+            cov = len(m) > 0
+        ev.append(dict(time=t, dir=d_, covered=cov))
+    return pd.DataFrame(ev)
 
 
 # ================================================================== UI HELPERS
@@ -786,20 +894,21 @@ with st.container(border=True):
         sym = st.text_input("NSE stock symbol (jaise RELIANCE, HDFCBANK, TCS)", value="RELIANCE").strip().upper()
         market = f"STOCK:{sym}"
         MARKETS[market] = dict(yf=f"{sym}.NS", kind="nse_eq", chain=sym, nse=True, lot=0)
-    n_trades = c2.radio("Kitne trade", [1, 2, 3], horizontal=True, help="Kitne option-trade card dikhane hain")
+    n_trades = c2.radio("Option cards", [1, 2, 3], horizontal=True, help="Trade ke liye kitne option-card dikhane hain")
+    mode = st.radio("Trade mode", ["Auto", "Quality", "Balanced", "Active"], horizontal=True,
+                    help="Auto = aapke target trades/din ke hisaab se sabse strict mode chunta hai. Active = zyada trades, kam strict.")
+    target = st.slider("Target trades/din (Auto me)", 4, 12, 8) if mode == "Auto" else 8
     with st.expander("⚙️ Advanced"):
-        level = st.select_slider("Setup strictness", options=list(LEVELS.keys()), value="Mid", help="Low=4/6, Mid=5/6, High=6/6 SMC points")
         ai_on = st.toggle("AI probability filter", value=True)
-        ai_thr = st.slider("AI min probability", 0.40, 0.75, 0.50, 0.01)
         capital = st.number_input("Capital", min_value=1000.0, value=100000.0, step=5000.0)
         risk_pct = st.slider("Risk per trade (%)", 0.25, 2.0, 1.0, 0.25)
-        max_sl = st.slider("Daily SL limit", 1, 4, 2)
+        max_sl = st.slider("Daily SL limit (sab TF milakar)", 1, 6, 3)
         lot = st.number_input("Lot / contract size (0 = chain se ya lots mat dikhao)", min_value=0.0, value=0.0,
                               key=f"lot_{market}", format="%.4f")
 
 
 @st.fragment(run_every=5)
-def app(market, n_trades, level, ai_on, ai_thr, capital, risk_pct, max_sl, lot):
+def app(market, n_trades, mode, target, ai_on, capital, risk_pct, max_sl, lot):
     cfg = MARKETS[market]
     risk_amt = capital * risk_pct / 100
 
@@ -895,18 +1004,34 @@ def app(market, n_trades, level, ai_on, ai_thr, capital, risk_pct, max_sl, lot):
                 if top:
                     st.caption("Strike filter: ITM, delta 0.55–0.70 (expiry ke paas ≥ 0.60). Levels = 1.2×live ATR move par live greeks se (estimate).")
 
+    # ---------------------------------------------------- data (sab timeframe) + mode
+    nse = cfg["nse"]
+    htf = load_htf(cfg["yf"])
+    bases, infos = {}, {}
+    for tf_ in TFS:
+        raw_ = load_ohlcv(market, tf_)
+        if raw_.empty or len(raw_) < 300:
+            continue
+        bases[tf_], infos[tf_] = ai_cached(market, tf_, str(raw_.index[-1]), raw_, htf)
+    if not bases:
+        st.error("Data nahi mila (market band ho sakta hai). Thodi der baad try karo.")
+        return
+    key = "|".join(f"{k}:{v.index[-1]}" for k, v in bases.items())
+    cal = calibrate(market, key, bases, float(target), ai_on, max_sl)
+    ci = cal["pick"] if mode == "Auto" else {"Quality": 0, "Balanced": 2, "Active": 4}[mode]
+    cf = {**CONFIGS[ci], "ai_on": ai_on}
+    sigd, sims = {}, {}
+    for tf_, b_ in bases.items():
+        sigd[tf_] = add_signals(b_, nse, cf)
+        sims[tf_] = simulate(sigd[tf_], int(tf_[:-1]), max_sl)
+    merged = merge_trades(sims, max_sl)
+
     # ---------------------------------------------------- 4 · PREDICTION
     with st.container(border=True):
         st.markdown('<div class="bt">4 · PREDICTION — ALL INDICATORS</div>', unsafe_allow_html=True)
-        tf = st.radio("Timeframe", ["5m", "10m", "15m", "30m"], index=2, horizontal=True, key="tf_sel")
-        mins = int(tf[:-1])
-        raw = load_ohlcv(market, tf)
-        if raw.empty or len(raw) < 300:
-            st.error("Is timeframe ka data nahi mila (market band ho sakta hai).")
-            return
-        htf = load_htf(cfg["yf"])
-        base, info = ai_cached(market, tf, str(raw.index[-1]), raw, htf)
-        d = add_signals(base, LEVELS[level], cfg["nse"], ai_on, ai_thr)
+        avail = [t_ for t_ in TFS if t_ in sigd]
+        tf = st.radio("Timeframe", avail, index=avail.index("15m") if "15m" in avail else 0, horizontal=True, key="tf_sel")
+        d, info = sigd[tf], infos[tf]
         last = d.iloc[-1]
         v = votes_from_row(last)
         if summ:
@@ -939,39 +1064,65 @@ def app(market, n_trades, level, ai_on, ai_thr, capital, risk_pct, max_sl, lot):
                               plot_bgcolor="#0b0e14", margin=dict(l=4, r=4, t=6, b=4), showlegend=False)
             st.plotly_chart(fig, width="stretch")
 
-    # ---------------------------------------------------- trade DB sync
-    sim = simulate(d, mins, max_sl)
+    # ---------------------------------------------------- trade DB sync (sab TF ke trade, duplicate hata kar)
     rows = db_load()
     ids = {r["id"] for r in rows}
     now = datetime.now(IST)
     cutoff = now - timedelta(days=7)
-    for _, r in sim.iterrows():
-        rid = f"{market}|{tf}|{pd.Timestamp(r['time']).isoformat()}"
-        if rid in ids or pd.Timestamp(r["time"]) < cutoff:
-            continue
-        fresh = (now - pd.Timestamp(r["time"]).to_pydatetime()).total_seconds() <= 3 * mins * 60
-        opts = None
-        if fresh and chain_df is not None:
-            side_r = 1 if r["dir"] == "BULLISH" else -1
-            lv_r = dict(entry=r["entry"], sl=r["sl"], t1=r["t1"], t2=r["t2"], t3=r["t3"])
-            opts = rank_options(chain_df, spot, side_r, lv_r, hold_min=mins * 6) or None
-        rows.append(new_record(market, tf, mins, r, opts))
+    if len(merged):
+        for _, r in merged[merged["time"] >= cutoff].iterrows():
+            tf_r = r["tf"]
+            mins_r = int(tf_r[:-1])
+            tr_ = pd.Timestamp(r["time"])
+            rid = f"{market}|{tf_r}|{tr_.isoformat()}"
+            if rid in ids:
+                continue
+            if any(x["asset"] == market and x["dir"] == r["dir"] and abs((pd.Timestamp(x["time"]) - tr_).total_seconds()) < DEDUP_MIN * 60 for x in rows):
+                continue
+            fresh = (now - tr_.to_pydatetime()).total_seconds() <= 3 * mins_r * 60
+            opts = None
+            if fresh and chain_df is not None:
+                side_r = 1 if r["dir"] == "BULLISH" else -1
+                lv_r = dict(entry=r["entry"], sl=r["sl"], t1=r["t1"], t2=r["t2"], t3=r["t3"])
+                opts = rank_options(chain_df, spot, side_r, lv_r, hold_min=mins_r * 6) or None
+            rows.append(new_record(market, tf_r, mins_r, r, opts))
     c5 = load_ohlcv(market, "5m")
     for r in rows:
         if r["asset"] == market and not r.get("final") and len(c5):
             r.update(evaluate(r, c5))
     db_save(rows)
-    mine = [r for r in rows if r["asset"] == market]
-    cur_list = sorted([r for r in mine if r["tf"] == tf], key=lambda r: r["time"])
+    mine = sorted([r for r in rows if r["asset"] == market], key=lambda r: r["time"])
+    today_rows = [r for r in mine if pd.Timestamp(r["time"]).tz_convert(IST).date() == now.date()]
+    n_active = sum(1 for r in mine if not r.get("final"))
+    m10 = merged[merged["time"] >= now - timedelta(days=10)] if len(merged) else merged
+    st10 = stats(m10)
+    per_day = round(len(m10) / cal["days"], 1)
+    ref15 = bases.get("15m", next(iter(bases.values())))
+    moves = big_moves(ref15, merged)
 
     # ---------------------------------------------------- 5 · TRADE
     with st.container(border=True):
         st.markdown('<div class="bt">5 · TRADE — KAB, KITNE ME, KAHAN TAK</div>', unsafe_allow_html=True)
-        if not cur_list:
-            st.markdown('<div class="card w"><div class="nm">⏳ Naya trade aane ka wait</div><div class="vt">SMC points + AI + trend sab match '
-                        'hone par yahan trade aayega. Tab tak koi trade mat lo.</div></div>', unsafe_allow_html=True)
+        exp_txt = "backtest me abhi trade nahi" if not st10 else f"T1 reach <b>{st10['t1']}%</b> · SL <b>{st10['sl']}%</b> · Expectancy <b>{st10['exp']}R</b>"
+        st.markdown(f"""<div class="vt">Mode <b>{mode}</b> → <b>{CONFIGS[ci]['name']}</b> · last 10 din: <b>{per_day}</b> trade/din · {exp_txt}<br>
+Aaj ab tak: <b>{len(today_rows)}</b> trade (target {target}/din) · Abhi active: <b>{n_active}</b> · Trade sab timeframe (5/10/15/30m) se aate hain</div>""", unsafe_allow_html=True)
+        if mode == "Auto" and not cal["met"]:
+            st.warning(f"Data me {target} trade/din banne layak signal nahi mile — sabse loose mode lagaya hai. Target kam karo ya Active mode dekho.")
+        if st10 and st10["exp"] < 0:
+            st.warning("Is mode ka last 10 din ka expectancy negative hai — frequency badhane se accuracy ghat rahi hai. Strict mode (Quality/Balanced) dekho.")
+        if len(moves):
+            cov = int(moves["covered"].sum())
+            st.caption(f"Pichle 7 din ke bade moves (1 ghante me ≥ {BIG_MOVE_ATR:g}×ATR): {len(moves)} · trade mila: {cov} ({cov / len(moves) * 100:.0f}%)")
+            recent = moves[(moves["time"] >= now - timedelta(minutes=90)) & (~moves["covered"])]
+            if len(recent):
+                mv = recent.iloc[-1]
+                st.warning(f"⚡ Bada {'BULL' if mv['dir'] == 'BULLISH' else 'BEAR'} move chal raha hai ({mv['time'].strftime('%I:%M %p')}) par trade nahi bana — "
+                           "filters ne roka. Late entry (chase) mat karo, agle setup ka wait karo.")
+        if not mine:
+            st.markdown('<div class="card w"><div class="nm">⏳ Naya trade aane ka wait</div><div class="vt">Setup + AI + trend match hone par yahan trade aayega. '
+                        'Tab tak koi trade mat lo.</div></div>', unsafe_allow_html=True)
         else:
-            rec = cur_list[-1]
+            rec = mine[-1]
             side = 1 if rec["dir"] == "BULLISH" else -1
             final = rec.get("final")
             chip = "y" if not final else ("g" if rec["status"].startswith(("T1", "T2", "T3")) else "r" if rec["status"] == "SL HIT" else "b")
@@ -983,7 +1134,7 @@ def app(market, n_trades, level, ai_on, ai_thr, capital, risk_pct, max_sl, lot):
             e_chip = ('<span class="chip r">EXIT: BREAKOUT SUSTAIN NAHI HUA</span>' if no_follow else
                       '<span class="chip g">ENTRY VALID</span>' if entry_ok else '<span class="chip r">ENTRY WINDOW NIKAL GAYA</span>' if not final else "")
             cc = "c" if side == 1 else "p"
-            st.markdown(f"""<div class="card {cc}"><div class="nm">{'🟢 BUY CALL (CE)' if side == 1 else '🔴 BUY PUT (PE)'} · {market} · {tf}
+            st.markdown(f"""<div class="card {cc}"><div class="nm">{'🟢 BUY CALL (CE)' if side == 1 else '🔴 BUY PUT (PE)'} · {market} · {rec['tf']} · {rec.get('setup', '')}
 <span class="chip {chip}">{rec['status']}</span>{e_chip}</div>
 <div class="row"><div class="cell"><small>Spot Entry</small><b>{rec['entry']:,.2f}</b></div><div class="cell"><small>Spot SL</small><b>{rec['sl']:,.2f}</b></div>
 <div class="cell"><small>Spot T1</small><b>{rec['t1']:,.2f}</b></div><div class="cell"><small>Spot T2</small><b>{rec['t2']:,.2f}</b></div></div>
@@ -1000,6 +1151,13 @@ def app(market, n_trades, level, ai_on, ai_thr, capital, risk_pct, max_sl, lot):
                 st.caption("Option levels trade banne ke waqt ke live greeks se nikle (delta-gamma-theta estimate). Asli premium thoda alag ho sakta hai.")
             else:
                 st.info("Is trade ke time option chain snapshot nahi tha, isliye option premium levels nahi hain. Upar spot levels se kaam karo.")
+        if today_rows:
+            st.markdown("**Aaj ke sab trades**")
+            th = pd.DataFrame(today_rows).sort_values("time", ascending=False)
+            setup_col = th["setup"] if "setup" in th else pd.Series([""] * len(th), index=th.index)
+            st.dataframe(pd.DataFrame({"Time": th["time"].map(fmt_t), "TF": th["tf"], "Setup": setup_col,
+                                       "Side": th["dir"].map({"BULLISH": "CE", "BEARISH": "PE"}), "Entry": th["entry"], "SL": th["sl"],
+                                       "T1": th["t1"], "Status": th["status"]}), hide_index=True, width="stretch")
 
     # ---------------------------------------------------- 6 · HISTORY
     with st.container(border=True):
@@ -1009,25 +1167,30 @@ def app(market, n_trades, level, ai_on, ai_thr, capital, risk_pct, max_sl, lot):
             st.caption("Abhi koi trade history nahi.")
         else:
             h = pd.DataFrame(hist).sort_values("time", ascending=False)
-            fin = h[h["final"] == True]  # noqa: E712
             k = st.columns(4)
             k[0].metric("Trades", len(h))
             k[1].metric("T1 hit", int(h["h1"].sum()))
             k[2].metric("T2 hit", int(h["h2"].sum()))
             k[3].metric("SL hit", int((h["status"] == "SL HIT").sum()))
-            show = pd.DataFrame({"Time": h["time"].map(fmt_t), "TF": h["tf"], "Side": h["dir"].map({"BULLISH": "CE", "BEARISH": "PE"}),
+            setup_h = h["setup"] if "setup" in h else pd.Series([""] * len(h), index=h.index)
+            show = pd.DataFrame({"Time": h["time"].map(fmt_t), "TF": h["tf"], "Setup": setup_h,
+                                 "Side": h["dir"].map({"BULLISH": "CE", "BEARISH": "PE"}),
                                  "Entry": h["entry"], "SL": h["sl"], "T1": h["t1"], "T2": h["t2"], "Status": h["status"], "R": h["R"],
-                                 "Closed": h["closed"].map(lambda x: fmt_t(x) if x else "-")})
+                                 "Closed": h["closed"].map(fmt_t)})
             st.dataframe(show, hide_index=True, width="stretch")
-        with st.expander("📊 Backtest + AI skill (purane data par)"):
-            s_ = stats(sim)
-            if s_:
-                st.write(f"Trades **{s_['n']}** · T1 reach **{s_['t1']}%** · T2 reach **{s_['t2']}%** · SL (full) **{s_['sl']}%** · "
-                         f"Expectancy **{s_['exp']}R** · Net **{s_['net']}R** · Max DD **{s_['dd']}R**")
-                st.caption("Expectancy negative ya trades < 20 ho to is setup par asli paisa mat lagao.")
+        with st.expander("📊 Backtest: mode-wise trades/din vs accuracy (last 10 din)"):
+            ct = pd.DataFrame(cal["table"]).rename(columns={"name": "Mode", "n": "Trades", "per_day": "Trade/din", "t1": "T1 reach %", "sl": "SL %", "exp": "Expectancy R"})
+            st.dataframe(ct[["Mode", "Trades", "Trade/din", "T1 reach %", "SL %", "Expectancy R"]], hide_index=True, width="stretch")
+            st.caption("Jitni zyada trade/din, utni accuracy aam taur par girti hai. Yahi table dekh kar mode chuno.")
+            if len(m10):
+                ps_ = m10[m10["outcome"] != "OPEN"].groupby("setup").agg(Trades=("R", "size"), Expectancy_R=("R", "mean"), T1_reach=("h1", "mean"))
+                ps_["T1_reach"] = (ps_["T1_reach"] * 100).round(0)
+                ps_["Expectancy_R"] = ps_["Expectancy_R"].round(2)
+                st.markdown("**Setup-wise (SMC / Breakout / Pullback)**")
+                st.dataframe(ps_.reset_index(), hide_index=True, width="stretch")
             auc = [x["auc"] for x in info.values()]
-            st.write("AI AUC (out-of-sample): " + " / ".join("—" if a != a else f"{a:.3f}" for a in auc) + "  (0.50 = random)")
+            st.write(f"AI AUC ({tf}, out-of-sample): " + " / ".join("—" if a != a else f"{a:.3f}" for a in auc) + "  (0.50 = random)")
     st.caption("Option buying me SL lagna normal hai. Koi bhi system loss ki guarantee nahi deta — risk % se hi lots lo.")
 
 
-app(market, n_trades, level, ai_on, ai_thr, capital, risk_pct, max_sl, lot)
+app(market, n_trades, mode, target, ai_on, capital, risk_pct, max_sl, lot)
