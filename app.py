@@ -1,5 +1,6 @@
 import json
 import math
+import traceback
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -20,6 +21,7 @@ LEVELS = {"Low": 4, "Mid": 5, "High": 6}
 IND = ("nse", "nse_eq", "bse")   # Indian exchanges (greeks IV se calculate, 15:30 close)
 IV_RICH = 1.25         # ATM IV / realized vol isse upar = option mehenga
 SUSTAIN_MIN = 20       # breakout follow-through check (minutes)
+APP_VER = "v7"           # code badalne par ise badlo: purana cache apne aap invalid ho jata hai
 TFS = ["5m", "10m", "15m", "30m"]
 DEDUP_MIN = 15         # same direction ke trade itne min ke andar dobara count nahi hote (sab TF milakar)
 BIG_MOVE_ATR = 2.0     # 1 ghante me itni ATR move = "bada move"
@@ -302,6 +304,12 @@ def ai_cached(market: str, tf: str, last_ts: str, _raw, _htf):
 def add_signals(d: pd.DataFrame, nse: bool, cf: dict) -> pd.DataFrame:
     d = d.copy()
     n = len(d)
+    for col in ("bo_buy", "bo_sell", "pb_buy", "pb_sell"):
+        if col not in d:
+            d[col] = False
+    for col in ("p_long", "p_short"):
+        if col not in d:
+            d[col] = np.nan
     buy, sell = d["buy_score"].to_numpy(), d["sell_score"].to_numpy()
     dirn, setup = np.zeros(n, dtype=int), np.array([""] * n, dtype=object)
 
@@ -755,7 +763,7 @@ def tf_trend(market: str) -> float:
         raw = load_ohlcv(market, tf)
         if raw.empty or len(raw) < 150:
             continue
-        f = feat_cached(market, tf, str(raw.index[-1]), raw, htf)
+        f = feat_cached(market, tf, f"{raw.index[-1]}|{APP_VER}", raw, htf)
         vals.append(tally(votes_from_row(f.iloc[-1]))[2])
     return float(np.mean(vals)) if vals else 0.0
 
@@ -905,10 +913,22 @@ with st.container(border=True):
         max_sl = st.slider("Daily SL limit (sab TF milakar)", 1, 6, 3)
         lot = st.number_input("Lot / contract size (0 = chain se ya lots mat dikhao)", min_value=0.0, value=0.0,
                               key=f"lot_{market}", format="%.4f")
+        if st.button("🧹 Cache saaf karo"):
+            st.cache_data.clear()
+            st.cache_resource.clear()
+            st.success("Cache saaf. Ab page refresh hoga.")
 
 
 @st.fragment(run_every=5)
-def app(market, n_trades, mode, target, ai_on, capital, risk_pct, max_sl, lot):
+def app(*args):
+    try:
+        _app_body(*args)
+    except Exception as e:
+        st.error(f"Kuch gadbad hui: {type(e).__name__}. Advanced me 'Cache saaf karo' dabao. Phir bhi aaye to neeche ka text bhej do.")
+        st.code(traceback.format_exc()[-1500:])
+
+
+def _app_body(market, n_trades, mode, target, ai_on, capital, risk_pct, max_sl, lot):
     cfg = MARKETS[market]
     risk_amt = capital * risk_pct / 100
 
@@ -932,7 +952,7 @@ def app(market, n_trades, mode, target, ai_on, capital, risk_pct, max_sl, lot):
     raw15 = load_ohlcv(market, "15m")
     atr15, rv = None, None
     if len(raw15) > 120:
-        f15 = feat_cached(market, "15m", str(raw15.index[-1]), raw15, load_htf(cfg["yf"]))
+        f15 = feat_cached(market, "15m", f"{raw15.index[-1]}|{APP_VER}", raw15, load_htf(cfg["yf"]))
         atr15 = float(f15["atr"].iloc[-1])
         lr = np.log(raw15["close"]).diff().dropna()
         bpd = len(raw15) / max(1, raw15.index.normalize().nunique())
@@ -1012,18 +1032,31 @@ def app(market, n_trades, mode, target, ai_on, capital, risk_pct, max_sl, lot):
         raw_ = load_ohlcv(market, tf_)
         if raw_.empty or len(raw_) < 300:
             continue
-        bases[tf_], infos[tf_] = ai_cached(market, tf_, str(raw_.index[-1]), raw_, htf)
+        try:
+            bases[tf_], infos[tf_] = ai_cached(market, tf_, f"{raw_.index[-1]}|{APP_VER}", raw_, htf)
+        except Exception as e:
+            st.caption(f"⚠️ {tf_} timeframe skip hua ({type(e).__name__}).")
     if not bases:
         st.error("Data nahi mila (market band ho sakta hai). Thodi der baad try karo.")
         return
-    key = "|".join(f"{k}:{v.index[-1]}" for k, v in bases.items())
-    cal = calibrate(market, key, bases, float(target), ai_on, max_sl)
+    key = "|".join(f"{k}:{v.index[-1]}" for k, v in bases.items()) + f"|{APP_VER}"
+    try:
+        cal = calibrate(market, key, bases, float(target), ai_on, max_sl)
+    except Exception as e:
+        st.caption(f"⚠️ Mode calibration skip hua ({type(e).__name__}) — Balanced mode lagaya.")
+        cal = dict(table=[], pick=2, met=False, days=1)
     ci = cal["pick"] if mode == "Auto" else {"Quality": 0, "Balanced": 2, "Active": 4}[mode]
     cf = {**CONFIGS[ci], "ai_on": ai_on}
     sigd, sims = {}, {}
     for tf_, b_ in bases.items():
-        sigd[tf_] = add_signals(b_, nse, cf)
-        sims[tf_] = simulate(sigd[tf_], int(tf_[:-1]), max_sl)
+        try:
+            sigd[tf_] = add_signals(b_, nse, cf)
+            sims[tf_] = simulate(sigd[tf_], int(tf_[:-1]), max_sl)
+        except Exception as e:
+            st.caption(f"⚠️ {tf_} ke signal nahi ban paye ({type(e).__name__}).")
+    if not sigd:
+        st.error("Signals nahi ban paye. 'Cache saaf karo' dabao (Advanced me) ya thodi der baad try karo.")
+        return
     merged = merge_trades(sims, max_sl)
 
     # ---------------------------------------------------- 4 · PREDICTION
